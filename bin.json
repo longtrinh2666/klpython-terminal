@@ -14,6 +14,7 @@
         "help-1.0.0.py": "e2bbc5d1c3acfe2317344999a446123e081b35349580480be17232abf573af49",
         "if-1.0.0.py": "940a2ada9d84db7cc2fda45d9caac1d021cf0084a767107f0f0723e4fe9af258",
         "ls-1.0.0.py": "4043ea2f6c24beef9b879f13ef3d6b61e5349a025a72dd625c517d2196f11a2b",
+        "lscpu.py": "e4d030912d431fbae62317c047db4504bca1fe14be0d0a23c0d37f40e2474d5d",
         "mkdir-1.0.0.py": "c5cdf9083e87d316cc3ae7e821c624946d90c0e4dcf59d8f90ea9d14b56fd7ae",
         "mkfile-1.0.0.py": "944b4dd7c589cf1a666dfb44dcbc7d09498bd7568a0e14c396f774330a8f3b9b",
         "mv-1.0.0.py": "681cca419bbaf0089098077f578d198611d92bde0da25a8671d3ab0a7751a984",

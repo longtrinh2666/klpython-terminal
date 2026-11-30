@@ -16,6 +16,7 @@
         "help-1.0.0.py",
         "if-1.0.0.py",
         "ls-1.0.0.py",
+        "lscpu.py",
         "mkdir-1.0.0.py",
         "mkfile-1.0.0.py",
         "mv-1.0.0.py",
