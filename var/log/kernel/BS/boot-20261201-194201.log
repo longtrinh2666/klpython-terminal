@@ -1,0 +1,48 @@
+# KLPython BS log | 2026-12-01T19:42:01
+# kernel=1.3.0 | host=LONG-PC | os=Windows 10 | python=3.10.5
+[    0.000000] [INFO] [bs.core] KLPython Bin Service starting (kernel 1.3.0)
+[    0.000000] [INFO] [bs.mirror] mirror.txt: 1 source(s) configured
+[    0.532000] [OK  ] [bs.mirror] connected to 'KLpython-official-mirror'
+[    1.016000] [OK  ] [bs.mirror] 'KLpython-official-mirror': kernel 1.3.0 manifest loaded (34 packs)
+[    1.532000] [OK  ] [bs.mirror] 'KLpython-official-mirror': 34 checksums loaded
+[    1.532000] [OK  ] [bs.cache] hash cache written (34 entries)
+[    1.532000] [INFO] [bs.cache] trusted.json not found, skipping
+[    1.532000] [INFO] [bs.core] scanning D:\python\KLPython\main\klpython-terminal-1.3.0\usr\bin [online]
+[    1.547000] [OK  ] [bs.load] cat-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.547000] [OK  ] [bs.load] cd-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.547000] [OK  ] [bs.load] clear-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.547000] [OK  ] [bs.load] cp-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.563000] [OK  ] [bs.load] date-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.563000] [OK  ] [bs.load] echo-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.563000] [OK  ] [bs.load] edit-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.579000] [OK  ] [bs.load] example.py: loaded (verified, author=guest)
+[    1.579000] [OK  ] [bs.load] exit-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.579000] [OK  ] [bs.load] export-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.594000] [OK  ] [bs.load] find-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.594000] [OK  ] [bs.load] grep-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.594000] [OK  ] [bs.load] help-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.610000] [OK  ] [bs.load] if-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.610000] [OK  ] [bs.load] ls-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.625000] [OK  ] [bs.load] lscpu.py: loaded (verified, author=longtrinh2666)
+[    1.625000] [OK  ] [bs.load] mkdir-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.641000] [OK  ] [bs.load] mkfile-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.641000] [OK  ] [bs.load] mv-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.766000] [OK  ] [bs.load] nwm-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.766000] [OK  ] [bs.load] pwd-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.782000] [OK  ] [bs.load] python-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.797000] [OK  ] [bs.load] read-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.797000] [OK  ] [bs.load] rm-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.797000] [OK  ] [bs.load] run-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.813000] [OK  ] [bs.load] sleep-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.813000] [OK  ] [bs.load] tar-1.0.0.py: loaded (verified, author=longtrinh2666)
+[   17.860000] [OK  ] [bs.load] testenv-1.0.0.py: loaded (verified, author=longtrinh2666)
+[   17.860000] [OK  ] [bs.load] type-1.0.0.py: loaded (verified, author=longtrinh2666)
+[   17.875000] [OK  ] [bs.load] untar-1.0.0.py: loaded (verified, author=longtrinh2666)
+[   17.875000] [OK  ] [bs.load] unzip-1.0.0.py: loaded (verified, author=longtrinh2666)
+[   17.875000] [OK  ] [bs.load] ver-1.0.0.py: loaded (verified, author=longtrinh2666)
+[   17.891000] [OK  ] [bs.load] while-1.0.0.py: loaded (verified, author=longtrinh2666)
+[   17.891000] [OK  ] [bs.load] zip-1.0.0.py: loaded (verified, author=longtrinh2666)
+[   17.891000] [INFO] [bs.core] summary: loaded=34 sandboxed=0 denied=0 failed=0
+[   17.891000] [OK  ] [bs.core] bin service ready (online)
+[   17.891000] [INFO] [bs.log] log written to D:\python\KLPython\main\klpython-terminal-1.3.0\var\log\kernel\BS\last-logs.txt
+[   17.891000] [INFO] [bs.log] archive: D:\python\KLPython\main\klpython-terminal-1.3.0\var\log\kernel\BS\boot-20261201-194201.log

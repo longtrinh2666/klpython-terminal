@@ -1,0 +1,62 @@
+# KLPython BS log | 2026-12-01T19:20:45
+# kernel=1.3.0 | host=LONG-PC | os=Windows 10 | python=3.14.7
+[    0.003277] [INFO] [bs.core] KLPython Bin Service starting (kernel 1.3.0)
+[    0.004298] [INFO] [bs.mirror] mirror.txt: 1 source(s) configured
+[    0.621118] [OK  ] [bs.mirror] connected to 'KLpython-official-mirror'
+[    1.097319] [OK  ] [bs.mirror] 'KLpython-official-mirror': kernel 1.3.0 manifest loaded (34 packs)
+[    1.616348] [OK  ] [bs.mirror] 'KLpython-official-mirror': 34 checksums loaded
+[    1.618368] [OK  ] [bs.cache] hash cache written (34 entries)
+[    1.619047] [INFO] [bs.cache] trusted.json not found, skipping
+[    1.626163] [INFO] [bs.core] scanning D:\python\KLPython\main\klpython-terminal-1.3.0\usr\bin [online]
+[    1.631154] [OK  ] [bs.load] cat-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.633938] [OK  ] [bs.load] cd-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.636587] [OK  ] [bs.load] clear-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.640299] [OK  ] [bs.load] cp-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.643104] [OK  ] [bs.load] date-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.646069] [OK  ] [bs.load] echo-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.650042] [OK  ] [bs.load] edit-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.653396] [OK  ] [bs.load] example.py: loaded (verified, author=guest)
+[    1.656859] [OK  ] [bs.load] exit-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.660143] [OK  ] [bs.load] export-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.663993] [OK  ] [bs.load] find-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.668201] [OK  ] [bs.load] grep-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.672087] [OK  ] [bs.load] help-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.675644] [OK  ] [bs.load] if-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.680249] [OK  ] [bs.load] ls-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.683591] [OK  ] [bs.load] lscpu.py: loaded (verified, author=longtrinh2666)
+[    1.686474] [OK  ] [bs.load] mkdir-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.690441] [OK  ] [bs.load] mkfile-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.694594] [OK  ] [bs.load] mv-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.801942] [OK  ] [bs.load] nwm-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.804866] [OK  ] [bs.load] pwd-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.810926] [OK  ] [bs.load] python-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.813514] [OK  ] [bs.load] read-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.815912] [OK  ] [bs.load] rm-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.818903] [OK  ] [bs.load] run-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.822334] [OK  ] [bs.load] sleep-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.833447] [OK  ] [bs.load] tar-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.848427] [OK  ] [bs.load] testenv-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.851108] [OK  ] [bs.load] type-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.854006] [OK  ] [bs.load] untar-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.857268] [OK  ] [bs.load] unzip-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.860030] [OK  ] [bs.load] ver-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.862536] [OK  ] [bs.load] while-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.865006] [OK  ] [bs.load] zip-1.0.0.py: loaded (verified, author=longtrinh2666)
+[    1.865734] [INFO] [bs.core] summary: loaded=34 sandboxed=0 denied=0 failed=0
+[    1.866362] [OK  ] [bs.core] bin service ready (online)
+[    1.867321] [INFO] [bs.log] log written to D:\python\KLPython\main\klpython-terminal-1.3.0\var\log\kernel\BS\last-logs.txt
+[    1.868034] [INFO] [bs.log] archive: D:\python\KLPython\main\klpython-terminal-1.3.0\var\log\kernel\BS\boot-20261201-192045.log
+[   14.493805] [INFO] [shell] ADMIN: D:\python\KLPython\main\klpython-terminal-1.3.0\root# ls
+[   14.493926] [INFO] [bs.exec] running ls command from ls-1.0.0.py
+[   14.495130] [OK  ] [bs.exec] ls-1.0.0.py: 
+
+Directory of D:\python\KLPython\main\klpython-terminal-1.3.0\root
+
+[Folder] t                              2026-10-19 00:09:52
+[   14.495219] [INFO] [bs.exec] done (1 ms)
+[   26.339871] [INFO] [shell] ADMIN: D:\python\KLPython\main\klpython-terminal-1.3.0\root# bin list
+[   39.909465] [INFO] [shell] ADMIN: D:\python\KLPython\main\klpython-terminal-1.3.0\root# testenv
+[   39.909581] [INFO] [bs.exec] running testenv command from testenv-1.0.0.py
+[   39.909856] [OK  ] [bs.exec] testenv-1.0.0.py: 
+Hello world
+[   39.909962] [INFO] [bs.exec] done (0 ms)
