@@ -1,21 +1,35 @@
 author = "longtrinh2666"
 version = "1.0.0"
+description = "Create directories"
+
 import os
 
-def register(commands, name="mkdir"):
-    def mkdir_command(args):
-        if args:  # kiểm tra có tham số không
-            new_folder = args[0]
-            try:
-                os.mkdir(new_folder)
-                print("Folder created successfully ✅")
-            except FileExistsError:
-                print("E: Folder already exists")
-            except FileNotFoundError:
-                print("E: Invalid path")
-            except Exception as e:
-                print("E:", e)
-        else:
-            print("Usage: mkdir <foldername>")
 
-    commands["mkdir"] = mkdir_command
+def register(commands, ENV=None):
+    def mkdir(args):
+        rest = list(args)
+        parents = False
+        if rest and rest[0] == "-p":
+            parents = True
+            rest = rest[1:]
+
+        if not rest:
+            print("usage: mkdir [-p] <dir>...")
+            return
+
+        for name in rest:
+            try:
+                if parents:
+                    os.makedirs(name, exist_ok=True)
+                else:
+                    os.mkdir(name)
+            except FileExistsError:
+                print(f"mkdir: cannot create directory '{name}': File exists")
+            except FileNotFoundError:
+                print(f"mkdir: cannot create directory '{name}': No such file or directory (use -p)")
+            except PermissionError:
+                print(f"mkdir: cannot create directory '{name}': Permission denied")
+            except OSError as e:
+                print(f"mkdir: cannot create directory '{name}': {e.strerror or e}")
+
+    commands["mkdir"] = mkdir

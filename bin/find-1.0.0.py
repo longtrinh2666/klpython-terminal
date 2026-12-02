@@ -1,32 +1,40 @@
 author = "longtrinh2666"
 version = "1.0.0"
+description = "Search file and folder names below a directory"
+
 import os
 
-def register(commands, ENV):
-    def find_cmd(args):
-        if not args:
-            print("Usage: find <filename>")
+
+def register(commands, ENV=None):
+    def find(args):
+        rest = list(args)
+        ignore_case = False
+        if rest and rest[0] == "-i":
+            ignore_case = True
+            rest = rest[1:]
+
+        if not rest:
+            print("usage: find [-i] <name> [path]")
             return
 
-        target_name = args[0]
-        curr_dir = ENV.get("current_dir", os.getcwd())
-        
-        found_matches = []
+        needle = rest[0].lower() if ignore_case else rest[0]
+        start = rest[1] if len(rest) > 1 else os.getcwd()
+        if not os.path.isdir(start):
+            print(f"find: '{start}': No such directory")
+            return
 
-        # Duyệt qua các thư mục và file từ thư mục hiện tại
-        for root, dirs, files in os.walk(curr_dir):
-            # Tìm kiếm trong tên file và tên thư mục
-            for name in files + dirs:
-                if target_name in name:
-                    rel_path = os.path.relpath(os.path.join(root, name), curr_dir)
-                    found_matches.append(rel_path)
+        matches = []
+        for root, dirs, files in os.walk(start):
+            for name in dirs + files:
+                hay = name.lower() if ignore_case else name
+                if needle in hay:
+                    matches.append(os.path.relpath(os.path.join(root, name), start))
 
-        if found_matches:
-            print(f"Found {len(found_matches)} match(es) for '{target_name}':")
-            for match in found_matches:
-                print(f"  {match}")
-        else:
-            print(f"No results found for '{target_name}'")
+        if not matches:
+            print(f"find: no match for '{rest[0]}'")
+            return
+        for m in sorted(matches):
+            print(m)
+        print(f"{len(matches)} match(es)")
 
-    # Đăng ký lệnh 'find' vào hệ thống commands của terminal
-    commands["find"] = find_cmd
+    commands["find"] = find

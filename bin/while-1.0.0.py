@@ -1,70 +1,106 @@
 author = "longtrinh2666"
 version = "1.0.0"
+description = "Loop blocks (while) for .kl scripts"
+
+import os
+import re
 import shlex
 
-def register(commands, ENV):
-    def eval_condition(cond_raw, env):
-        cond_str = cond_raw.strip()
-        
-        # 🟢 Hỗ trợ các từ khóa vòng lặp vô tận
-        if cond_str.lower() in ("true", "1", "yes", "on"): 
-            return True
-        if cond_str.lower() in ("false", "0", "no", "off"): 
-            return False
+_VAR = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+TRUE_WORDS = ("true", "1", "yes", "on")
+FALSE_WORDS = ("false", "0", "no", "off", "")
+MAX_LOOPS = 10000  # safety limit against endless loops
 
-        # Thay thế biến từ môi trường ENV nếu có
-        for k, v in env.items():
-            cond_str = cond_str.replace(f"${k}", str(v))
 
-        # Đánh giá các toán tử so sánh
-        for op in ["==", "!=", ">=", "<=", ">", "<"]:
-            if op in cond_str:
-                parts = cond_str.split(op, 1)
-                left = parts[0].strip().strip('"').strip("'")
-                right = parts[1].strip().strip('"').strip("'")
+def _split(line):
+    posix = os.name != "nt"
+    parts = shlex.split(line, posix=posix)
+    if not posix:
+        parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'" else p for p in parts]
+    return parts
 
-                is_num = left.replace('.', '', 1).isdigit() and right.replace('.', '', 1).isdigit()
-                if op == "==": return left == right
-                elif op == "!=": return left != right
-                elif op == ">": return (float(left) > float(right)) if is_num else (left > right)
-                elif op == "<": return (float(left) < float(right)) if is_num else (left < right)
-                elif op == ">=": return (float(left) >= float(right)) if is_num else (left >= right)
-                elif op == "<=": return (float(left) <= float(right)) if is_num else (left <= right)
+
+def _number(text):
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def eval_condition(cond_raw, env):
+    cond = cond_raw.strip()
+    low = cond.lower()
+    if low in TRUE_WORDS:
+        return True
+    if low in FALSE_WORDS:
         return False
 
+    # Substitute whole variable names only; unknown variables become empty, like a shell.
+    cond = _VAR.sub(lambda m: str(env.get(m.group(1) or m.group(2), "")), cond)
+
+    low = cond.strip().lower()
+    if low in TRUE_WORDS:
+        return True
+    if low in FALSE_WORDS:
+        return False
+
+    for op in ("==", "!=", ">=", "<=", ">", "<"):
+        if op in cond:
+            left, right = cond.split(op, 1)
+            left = left.strip().strip("\"'")
+            right = right.strip().strip("\"'")
+            ln, rn = _number(left), _number(right)
+            if ln is not None and rn is not None:
+                left, right = ln, rn
+            if op == "==":
+                return left == right
+            if op == "!=":
+                return left != right
+            if op == ">":
+                return left > right
+            if op == "<":
+                return left < right
+            if op == ">=":
+                return left >= right
+            return left <= right
+    return False
+
+
+def register(commands, ENV=None):
+    base_env = ENV if ENV is not None else {}
+
+    def run_flat(block):
+        for line in block:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line in ("break", "continue"):
+                return line
+            parts = _split(line)
+            if not parts:
+                continue
+            if parts[0] in commands:
+                commands[parts[0]](parts[1:])
+            else:
+                print(f"while: {parts[0]}: command not found")
+        return None
+
     def while_cmd(args, block=None, custom_env=None, block_executor=None):
-        env_to_use = custom_env if custom_env is not None else ENV
+        env = custom_env if custom_env is not None else base_env
         if not args or not block:
-            print("Usage: while <condition> (Used in .kl scripts)")
+            print("usage: while <condition>   (use inside .kl scripts)")
             return
 
-        cond_raw = " ".join(args).strip()
-        max_loops = 10000  # Giới hạn an toàn chống treo vòng lặp
+        cond = " ".join(args).strip()
+        runner = block_executor if block_executor is not None else run_flat
         count = 0
 
-        while eval_condition(cond_raw, env_to_use) and count < max_loops:
-            should_break = False
-            for line in block:
-                line = line.rstrip()
-                if not line or line.startswith("#"):
-                    continue
-                
-                if line == "break":
-                    should_break = True
-                    break
-                if line == "continue":
-                    break # Thoát vòng lặp hiện tại, chuyển sang chu kỳ kế tiếp
-
-                # Sử dụng shlex.split để xử lý an toàn các tham số có khoảng trắng (như read -p)
-                parts = shlex.split(line)
-                if parts:
-                    sub_cmd, sub_args = parts[0], parts[1:]
-                    if sub_cmd in commands:
-                        commands[sub_cmd](sub_args)
-                    else:
-                        print(f"E: Unknown command '{sub_cmd}' in while-block")
-
-            if should_break:
+        while eval_condition(cond, env):
+            if count >= MAX_LOOPS:
+                print(f"while: loop limit ({MAX_LOOPS}) reached, stopping")
+                break
+            result = runner(block)
+            if result == "break":
                 break
             count += 1
 

@@ -1,42 +1,43 @@
 author = "longtrinh2666"
 version = "1.0.0"
-import os
+description = "Move or rename files and directories"
 
-def register(commands, name="mv"):
-    def mv_command(args):
-        if not args or len(args) < 2:
-            print("Usage: mv <old_name> <new_name>")
-            print("       mv -r <old_folder> <new_folder>")
+import os
+import shutil
+
+
+def register(commands, ENV=None):
+    def mv(args):
+        rest = list(args)
+        dirs_only = False
+        if rest and rest[0] == "-r":
+            dirs_only = True
+            rest = rest[1:]
+
+        if len(rest) != 2:
+            print("usage: mv [-r] <old> <new>")
+            print("  -r  source must be a directory")
             return
 
-        # Nếu có cờ -r thì chỉ cho phép di chuyển thư mục
-        if args[0] == "-r":
-            if len(args) < 3:
-                print("Usage: mv -r <old_folder> <new_folder>")
-                return
-            old_name, new_name = args[1], args[2]
-            if not os.path.isdir(old_name):
-                print(f"E: '{old_name}' is not a folder.")
-                return
-            try:
-                os.rename(old_name, new_name)
-                print("The folder has been renamed or moved successfully ✅")
-            except FileNotFoundError:
-                print("E: The system cannot find the folder specified.")
-            except Exception as e:
-                print("E:", e)
-        else:
-            # Di chuyển file hoặc thư mục bình thường
-            old_name, new_name = args[0], args[1]
-            try:
-                os.rename(old_name, new_name)
-                print("The file/folder has been renamed or moved successfully ✅")
-            except FileNotFoundError:
-                print("E: The system cannot find the file specified.")
-            except Exception as e:
-                print("E: Error changing name:", e)
+        old, new = rest
+        if not os.path.exists(old):
+            print(f"mv: cannot stat '{old}': No such file or directory")
+            return
+        if dirs_only and not os.path.isdir(old):
+            print(f"mv: '{old}' is not a directory")
+            return
+        if os.path.exists(new) and not os.path.isdir(new):
+            print(f"mv: cannot move to '{new}': File exists")
+            return
 
-    # đăng ký cả mv và rename
-    commands["mv"] = mv_command
-    commands["rename"] = mv_command
+        try:
+            shutil.move(old, new)
+        except shutil.Error as e:
+            print(f"mv: {e}")
+        except PermissionError:
+            print("mv: Permission denied")
+        except OSError as e:
+            print(f"mv: {e.strerror or e}")
 
+    commands["mv"] = mv
+    commands["rename"] = mv

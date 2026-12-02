@@ -1,19 +1,27 @@
 author = "longtrinh2666"
 version = "1.0.0"
+description = "Change the working directory, or print it when no path is given"
+
 import os
 
-def register(commands, name="cd"):
-    def cd_command(args):
+
+def register(commands, ENV=None):
+    def cd(args):
         if not args:
             print(os.getcwd())
-        else:
-            path_2 = args[0]
-            try:
-                os.chdir(path_2)
-                print("Changed directory to:", os.getcwd())
-            except FileNotFoundError:
-                print("E: The system cannot find the path specified.")
-            except OSError:
-                print("E: Invalid path syntax")
+            return
 
-    commands["cd"] = cd_command
+        # Unquoted paths with spaces arrive as several arguments, so join them.
+        target = " ".join(args)
+        try:
+            os.chdir(os.path.expanduser(target))
+        except FileNotFoundError:
+            print(f"cd: {target}: No such file or directory")
+        except NotADirectoryError:
+            print(f"cd: {target}: Not a directory")
+        except PermissionError:
+            print(f"cd: {target}: Permission denied")
+        except OSError as e:
+            print(f"cd: {target}: {e.strerror or e}")
+
+    commands["cd"] = cd

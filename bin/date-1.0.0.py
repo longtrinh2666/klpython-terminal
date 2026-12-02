@@ -1,11 +1,14 @@
 author = "longtrinh2666"
 version = "1.0.0"
+description = "Print the current date and time"
+
 import datetime
 
-def register(commands, name="date"):
-    def date_command(args):
-        now = datetime.datetime.now()
-        print(f"Current date and time: {now.strftime('%Y-%m-%d %H:%M:%S')} ")
 
-    commands["date"] = date_command
-    commands["time"] = date_command
+def register(commands, ENV=None):
+    def date(args):
+        now = datetime.datetime.now().astimezone()
+        print(now.strftime("%a %b %d %H:%M:%S %Y %z"))
+
+    commands["date"] = date
+    commands["time"] = date

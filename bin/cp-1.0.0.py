@@ -1,36 +1,44 @@
 author = "longtrinh2666"
 version = "1.0.0"
+description = "Copy files, or directory trees with -f"
+
+import os
 import shutil
 
-def register(commands, name="copy"):
-    def copy_command(args):
-        if not args or len(args) < 2:
-            print("Usage: copy <src> <dst> | copy -f <src> <dst>")
+
+def register(commands, ENV=None):
+    def copy(args):
+        rest = list(args)
+        tree = False
+        if rest and rest[0] in ("-f", "-r", "-R"):
+            tree = True
+            rest = rest[1:]
+
+        if len(rest) != 2:
+            print("usage: copy [-f] <src> <dst>")
             return
 
-        if args[0] == "-f":
-            if len(args) < 3:
-                print("Usage: copy -f <src> <dst>")
-                return
-            src, dst = args[1], args[2]
-            try:
-                shutil.copytree(src, dst)
-                print("Folder copied successfully ✅")
-            except FileExistsError:
-                print("E: The destination folder already exists.")
-            except FileNotFoundError:
-                print("E: The source folder cannot be found.")
-            except Exception as e:
-                print("E:", e)
-        else:
-            src, dst = args[0], args[1]
-            try:
-                shutil.copy(src, dst)
-                print("File copied successfully ✅")
-            except FileNotFoundError:
-                print("E: The source file cannot be found.")
-            except Exception as e:
-                print("E:", e)
+        src, dst = rest
+        if not os.path.exists(src):
+            print(f"copy: cannot stat '{src}': No such file or directory")
+            return
 
-    commands["copy"] = copy_command
-    commands["cp"] = copy_command
+        try:
+            if os.path.isdir(src):
+                if not tree:
+                    print(f"copy: '{src}' is a directory (use -f to copy a directory tree)")
+                    return
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
+        except FileExistsError:
+            print(f"copy: cannot copy to '{dst}': File exists")
+        except shutil.SameFileError:
+            print(f"copy: '{src}' and '{dst}' are the same file")
+        except PermissionError:
+            print("copy: Permission denied")
+        except OSError as e:
+            print(f"copy: {e.strerror or e}")
+
+    commands["copy"] = copy
+    commands["cp"] = copy

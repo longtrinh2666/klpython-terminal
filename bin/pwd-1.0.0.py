@@ -1,11 +1,12 @@
 author = "longtrinh2666"
 version = "1.0.0"
+description = "Print the current working directory"
+
 import os
 
-def register(commands, ENV):
-    def pwd_cmd(args):
-        # Lấy trực tiếp từ os.getcwd() để luôn đồng bộ tuyệt đối với thực tế os.chdir()
+
+def register(commands, ENV=None):
+    def pwd(args):
         print(os.getcwd())
 
-    # Đăng ký lệnh 'pwd' vào hệ thống commands của terminal
-    commands["pwd"] = pwd_cmd
+    commands["pwd"] = pwd

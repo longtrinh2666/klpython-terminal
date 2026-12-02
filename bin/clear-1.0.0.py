@@ -1,13 +1,13 @@
 author = "longtrinh2666"
 version = "1.0.0"
-import os, platform
+description = "Clear the terminal screen"
 
-def register(commands, name="clear"):
-    def clear_command(args):
-        if platform.system() == "Windows":
-            os.system("cls")
-        else:
-            os.system("clear")
+import os
 
-    commands["clear"] = clear_command
-    commands["cls"] = clear_command
+
+def register(commands, ENV=None):
+    def clear(args):
+        os.system("cls" if os.name == "nt" else "clear")
+
+    commands["clear"] = clear
+    commands["cls"] = clear
