@@ -1,6 +1,6 @@
 author = "longtrinh2666"
 version = "1.0.0"
-description = "Network manager: interfaces, Wi-Fi, ping, speed test, public IP"
+description = "Network manager: interfaces, Wi-Fi, ping, speed test, public IP (direct or interactive)"
 
 import os
 import platform
@@ -11,7 +11,9 @@ import subprocess
 import tempfile
 from xml.sax.saxutils import escape
 
-HELP = """nwm commands:
+HELP = """usage: nwm [command]   (no command opens the interactive nwm shell)
+
+nwm commands:
   ipconfig | ifconfig                  show network interfaces and addresses
   wifi scan                            list visible Wi-Fi networks
   wifi connect <SSID> [password]       connect to a Wi-Fi network
@@ -202,8 +204,48 @@ def public_ip():
         print(f"nwm: cannot fetch public IP: {e}")
 
 
+def dispatch(parts):
+    """Run one nwm command. Returns False when the command asks to leave the shell."""
+    cmd, rest = parts[0].lower(), parts[1:]
+
+    if cmd in ("ipconfig", "ifconfig"):
+        show_interfaces()
+    elif cmd == "wifi":
+        sub = rest[0].lower() if rest else ""
+        if sub == "scan":
+            wifi_scan()
+        elif sub == "connect" and len(rest) >= 2:
+            wifi_connect(rest[1], rest[2] if len(rest) > 2 else None)
+        elif sub == "disconnect":
+            wifi_disconnect()
+        else:
+            print("usage: wifi scan | wifi connect <SSID> [password] | wifi disconnect")
+    elif cmd == "ping":
+        if rest:
+            ping(rest[0])
+        else:
+            print("usage: ping <host>")
+    elif cmd == "speedtest":
+        speed_test()
+    elif cmd == "publicip":
+        public_ip()
+    elif cmd == "help":
+        print(HELP)
+    elif cmd == "exit":
+        return False
+    else:
+        print(f"nwm: {cmd}: unknown command (type 'nwm help')")
+    return True
+
+
 def register(commands, ENV=None):
     def nwm(args):
+        # Direct mode: "nwm ipconfig", "nwm wifi scan", "nwm ping example.com", ...
+        if args:
+            dispatch(args)
+            return
+
+        # Interactive mode: plain "nwm"
         print("nwm: network manager ('help' for commands, 'exit' to quit)")
         while True:
             try:
@@ -218,35 +260,9 @@ def register(commands, ENV=None):
             except ValueError as e:
                 print(f"nwm: syntax error: {e}")
                 continue
-
-            cmd, rest = parts[0].lower(), parts[1:]
-
-            if cmd in ("ipconfig", "ifconfig"):
-                show_interfaces()
-            elif cmd == "wifi":
-                sub = rest[0].lower() if rest else ""
-                if sub == "scan":
-                    wifi_scan()
-                elif sub == "connect" and len(rest) >= 2:
-                    wifi_connect(rest[1], rest[2] if len(rest) > 2 else None)
-                elif sub == "disconnect":
-                    wifi_disconnect()
-                else:
-                    print("usage: wifi scan | wifi connect <SSID> [password] | wifi disconnect")
-            elif cmd == "ping":
-                if rest:
-                    ping(rest[0])
-                else:
-                    print("usage: ping <host>")
-            elif cmd == "speedtest":
-                speed_test()
-            elif cmd == "publicip":
-                public_ip()
-            elif cmd == "help":
-                print(HELP)
-            elif cmd == "exit":
+            if not parts:
+                continue
+            if not dispatch(parts):
                 break
-            else:
-                print(f"nwm: {cmd}: unknown command (type 'help')")
 
     commands["nwm"] = nwm

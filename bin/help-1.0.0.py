@@ -41,7 +41,7 @@ ENTRIES = [
     (("tar",), "tar -f <tar> <folder>", "Archive a whole folder."),
     (("tar",), "tar ls <tar>", "List the contents of a tar archive."),
     (("untar",), "untar <tar> [dst]", "Extract a tar archive."),
-    (("nwm",), "nwm", "Network manager (ifconfig, wifi, ping, speedtest)."),
+    (("nwm",), "nwm [command]", "Network manager. Run one command, or open its shell."),
     (("clear", "cls"), "clear | cls", "Clear the screen."),
     (("exit",), "exit [status]", "Quit the shell."),
 ]
