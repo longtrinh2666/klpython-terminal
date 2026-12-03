@@ -1,11 +1,18 @@
 author = "longtrinh2666"
 version = "1.0.0"
+description = "Open an interactive Python console"
+
 import code
 
-def register(commands, name="python"):
-    def python_command(args):
-        print("Entering Python interactive mode (type exit() or Ctrl+D to quit)")
-        # mở interactive console với toàn bộ biến hiện tại
-        code.interact(local=dict(globals(), **locals()))
 
-    commands["python"] = python_command
+def register(commands, ENV=None):
+    def python(args):
+        namespace = {"commands": commands, "ENV": ENV}
+        banner = "KLPython interactive console (exit() or Ctrl+D to return to the shell)"
+        try:
+            code.interact(banner=banner, local=namespace, exitmsg="")
+        except SystemExit:
+            # exit() inside the console must not terminate the whole shell
+            pass
+
+    commands["python"] = python

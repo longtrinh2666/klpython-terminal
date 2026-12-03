@@ -1,10 +1,13 @@
-def register(commands, plugin_name):
-    def hello(args):
-        print("Hello from sandbox plugin!")
-    # đăng ký lệnh theo namespace để tránh trùng
-    commands[f"hello"] = hello
-
-description = "Hello demo plugin"
-version = "1.0.0"
 author = "guest"
-# không có plugin_key → chạy sandbox
+version = "1.0.0"
+description = "Demo package that runs inside the sandbox"
+
+# This package has no imports and touches no files, so it can run in the
+# restricted sandbox. Use it as a template for unverified packages.
+
+
+def register(commands, ENV):
+    def hello(args):
+        print("hello: sandboxed package is working")
+
+    commands["hello"] = hello

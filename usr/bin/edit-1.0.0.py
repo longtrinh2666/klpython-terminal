@@ -1,61 +1,113 @@
 author = "longtrinh2666"
 version = "1.0.0"
+description = "Simple line-based text editor"
+
 import os
 
-def register(commands, name="edit"):
-    def edit_command(args):
-        if not args:
-            print("Usage: edit <filename>")
-            return
-        filename = args[0]
-        edit_file(filename)
+HELP = ":up  :down  :edit <n>  :add  :del <n>  :save  :wq  :exit  :help"
 
-    commands["edit"] = edit_command
+
+def register(commands, ENV=None):
+    def edit(args):
+        if not args:
+            print("usage: edit <file>")
+            return
+        edit_file(" ".join(args))
+
+    commands["edit"] = edit
 
 
 def edit_file(filename):
+    lines = []
+    if os.path.isdir(filename):
+        print(f"edit: {filename}: Is a directory")
+        return
     try:
         if os.path.exists(filename):
-            with open(filename, "r", encoding="utf-8") as f:
+            with open(filename, "r", encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
-        else:
-            lines = []
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+    except OSError as e:
+        print(f"edit: {filename}: {e.strerror or e}")
+        return
 
-        cursor = 0
-        while True:
-            print("\n--- File content ---")
-            for i, line in enumerate(lines):
-                marker = "->" if i == cursor else "  "
-                print(f"{marker} {i+1}: {line.rstrip()}")
+    cursor = 0
+    dirty = False
 
-            cmd = input("(edit mode) >>> ").strip()
+    def save():
+        try:
+            with open(filename, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+        except OSError as e:
+            print(f"edit: cannot write '{filename}': {e.strerror or e}")
+            return False
+        print(f"edit: wrote {len(lines)} line(s) to {filename}")
+        return True
 
-            if cmd == ":up":
-                cursor = max(0, cursor-1)
-            elif cmd == ":down":
-                cursor = min(len(lines)-1, cursor+1)
-            elif cmd.startswith(":edit"):
-                parts = cmd.split()
-                if len(parts) == 2 and parts[1].isdigit():
-                    n = int(parts[1]) - 1
-                    if 0 <= n < len(lines):
-                        new_text = input(f"New content for line {n+1}: ")
-                        lines[n] = new_text + "\n"
-                    else:
-                        print("E: Invalid line number")
-                else:
-                    print("Usage: :edit <line_number>")
-            elif cmd == ":add":
-                new_text = input("New line: ")
-                lines.append(new_text + "\n")
-            elif cmd == ":save":
-                with open(filename, "w", encoding="utf-8") as f:
-                    f.writelines(lines)
-                print("File saved ✅")
-            elif cmd == ":exit":
-                print("Exit edit mode ❌")
-                break
+    while True:
+        state = " [modified]" if dirty else ""
+        print(f"\n--- {filename} ({len(lines)} lines){state} ---")
+        if not lines:
+            print("(empty file)")
+        for i, line in enumerate(lines):
+            marker = "->" if i == cursor else "  "
+            print(f"{marker} {i + 1}: {line.rstrip()}")
+
+        try:
+            cmd = input("(edit) > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            cmd = ":exit"
+
+        parts = cmd.split()
+        op = parts[0] if parts else ""
+
+        if op == ":up":
+            cursor = max(0, cursor - 1)
+        elif op == ":down":
+            cursor = min(max(len(lines) - 1, 0), cursor + 1)
+        elif op == ":edit":
+            if len(parts) == 2 and parts[1].isdigit() and 1 <= int(parts[1]) <= len(lines):
+                n = int(parts[1]) - 1
+                try:
+                    lines[n] = input(f"line {n + 1}: ") + "\n"
+                    dirty = True
+                    cursor = n
+                except (EOFError, KeyboardInterrupt):
+                    print()
             else:
-                print("Commands: :up, :down, :edit <n>, :add, :save, :exit")
-    except Exception as e:
-        print("E: Error editing file:", e)
+                print("edit: usage: :edit <line number>")
+        elif op == ":add":
+            try:
+                lines.append(input("new line: ") + "\n")
+                dirty = True
+                cursor = len(lines) - 1
+            except (EOFError, KeyboardInterrupt):
+                print()
+        elif op == ":del":
+            if len(parts) == 2 and parts[1].isdigit() and 1 <= int(parts[1]) <= len(lines):
+                del lines[int(parts[1]) - 1]
+                dirty = True
+                cursor = min(cursor, max(len(lines) - 1, 0))
+            else:
+                print("edit: usage: :del <line number>")
+        elif op == ":save":
+            if save():
+                dirty = False
+        elif op == ":wq":
+            if save():
+                return
+        elif op == ":exit":
+            if dirty:
+                try:
+                    answer = input("edit: discard unsaved changes? [y/N] ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    answer = "y"
+                if answer != "y":
+                    continue
+            print("edit: closed")
+            return
+        else:
+            print(HELP)

@@ -1,7 +1,13 @@
 author = "longtrinh2666"
 version = "1.0.0"
+description = "Print the KLPython kernel version"
+
+import platform
+
+
 def register(commands, ENV):
-    def version_command(args):
-        print(f"ver: {ENV['ver']}")
-    commands["version"] = version_command
-    commands["ver"] = version_command
+    def ver(args):
+        print(f"KLPython kernel {ENV['ver']} (Python {platform.python_version()}, {platform.system()})")
+
+    commands["version"] = ver
+    commands["ver"] = ver

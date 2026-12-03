@@ -1,11 +1,9 @@
 # ==============================================================================
 # KLPYTHON TERMINAL KERNEL 1.3.0
-# Multi-mirror pack loader (BS - Bin Service) + shell loop
 # ==============================================================================
 import ast
 import atexit
-import builtins
-import hashlib
+import codecs
 import importlib
 import importlib.util
 import json
@@ -15,37 +13,333 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
+import env
 from datetime import datetime
 
-# ------------------------------------------------------------------------------
-# Paths / ENV (ROOT_DIR chỉ định nghĩa MỘT lần, theo vị trí file kernel)
-# ------------------------------------------------------------------------------
+WORKER_FLAG = "--worker"
+SENTINEL = "@@KLJSON@@"
+
+
+# ==============================================================================
+# Jail worker. Defined first and run before anything heavy is imported, so a
+# worker starts fast and never sees the kernel's own state.
+# ==============================================================================
+_EXEC_EVENTS = frozenset({
+    "subprocess.Popen", "os.system", "os.exec", "os.spawn", "os.posix_spawn",
+    "os.startfile", "os.fork", "os.forkpty", "os.kill", "os.killpg",
+    "_winapi.CreateProcess", "_winapi.TerminateProcess", "_winapi.OpenProcess",
+    "pty.spawn", "webbrowser.open",
+})
+_NET_EVENTS = frozenset({
+    "socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg",
+    "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex",
+    "socket.gethostbyaddr", "socket.getnameinfo", "socket.getservbyname",
+    "socket.getservbyport", "socket.sethostname",
+})
+_NET_PREFIXES = ("http.client.", "urllib.", "smtplib.", "ftplib.", "poplib.",
+                 "imaplib.", "telnetlib.", "nntplib.", "ssl.")
+_ALWAYS_BLOCKED = frozenset({
+    "gc.get_objects", "gc.get_referrers", "gc.get_referents",  # reach the hook's closure
+    "os.symlink", "os.link", "_winapi.CreateJunction",        # links would defeat path checks
+})
+_REGISTRY_READ = frozenset({
+    "OpenKey", "OpenKeyEx", "QueryValue", "QueryValueEx", "QueryInfoKey",
+    "EnumKey", "EnumValue", "ExpandEnvironmentStrings", "CloseKey",
+})
+# event -> indexes of the arguments that are paths being modified
+_WRITE_PATH_EVENTS = {
+    "os.remove": (0,), "os.rmdir": (0,), "os.rename": (0, 1), "os.mkdir": (0,),
+    "os.chmod": (0,), "os.chown": (0,), "os.truncate": (0,), "os.utime": (0,),
+    "os.mkfifo": (0,), "os.mknod": (0,), "os.setxattr": (0,), "os.removexattr": (0,),
+    "shutil.copyfile": (1,), "shutil.copymode": (1,), "shutil.copystat": (1,),
+    "shutil.copytree": (1,), "shutil.move": (0, 1), "shutil.rmtree": (0,),
+    "shutil.chown": (0,), "shutil.make_archive": (0,), "shutil.unpack_archive": (1,),
+    "sqlite3.connect": (0,),
+}
+_READ_PATH_EVENTS = {
+    "os.listdir": (0,),
+    "os.scandir": (0,),
+}
+_DESTRUCTIVE = frozenset({"os.remove", "os.rmdir", "os.rename", "shutil.rmtree", "shutil.move"})
+
+
+def _jail_install(policy):
+    """Install the audit hook. Hooks cannot be removed once added."""
+    _os = os
+    realpath = _os.path.realpath
+    normcase = _os.path.normcase
+    commonpath = _os.path.commonpath
+    fspath = _os.fspath
+    fsdecode = _os.fsdecode
+    write_fd = _os.write
+    hard_exit = _os._exit
+
+    perms = frozenset(policy["perms"])
+    hint = policy.get("hint", "")
+    write_roots = tuple(normcase(realpath(p)) for p in policy["write"])
+    read_any = bool(policy.get("read_any", False))
+    read_roots = tuple(normcase(realpath(p)) for p in policy.get("read", []))
+    deny_read = tuple(normcase(realpath(p)) for p in policy.get("deny_read", []))
+    null_paths = frozenset(normcase(p) for p in
+                           ("nul", "/dev/null", "/dev/tty", "/dev/stdout", "/dev/stderr", _os.devnull))
+    write_flags = (getattr(_os, "O_WRONLY", 1) | getattr(_os, "O_RDWR", 2) |
+                   getattr(_os, "O_APPEND", 8) | getattr(_os, "O_CREAT", 0x100) |
+                   getattr(_os, "O_TRUNC", 0x200))
+
+    def die(msg):
+        try:
+            write_fd(2, ("kernel: permission denied: " + msg + "\n").encode("utf-8", "replace"))
+        except Exception:
+            pass
+        hard_exit(126)
+
+    def need(perm, what):
+        if perm not in perms:
+            die(f"{what}: permission '{perm}' is not granted ({hint})")
+
+    def inside(path, roots):
+        for r in roots:
+            try:
+                if commonpath((path, r)) == r:
+                    return True
+            except ValueError:  # different drives
+                continue
+        return False
+
+    def to_path(p):
+        if isinstance(p, bytes):
+            p = fsdecode(p)
+        raw = fspath(p)
+        return raw, normcase(realpath(raw))
+
+    def check_write(p, what, destructive=False):
+        if isinstance(p, int):
+            return
+        try:
+            raw, norm = to_path(p)
+        except (TypeError, ValueError):
+            return
+        if normcase(raw) in null_paths:
+            return
+        if not inside(norm, write_roots):
+            die(f"{what} '{raw}' outside the permission ")
+        if destructive and norm in write_roots:
+            die(f"{what} '{raw}' the root's home itself cannot be removed or renamed")
+
+    def check_read(p, what):
+        if isinstance(p, int):
+            return
+        try:
+            raw, norm = to_path(p)
+        except (TypeError, ValueError):
+            return
+        if deny_read and (norm in deny_read or inside(norm, deny_read)):
+            die(f"{what} '{raw}' this location is private to the kernel")
+        if read_any:
+            return
+        if not inside(norm, read_roots + write_roots):
+            die(f"{what} '{raw}' reading outside the root is disabled (etc/jail.json)")
+
+    def hook(event, args):
+        if event == "open":
+            path = args[0]
+            mode = args[1] if len(args) > 1 else None
+            flags = args[2] if len(args) > 2 else None
+            write = (isinstance(mode, str) and any(c in mode for c in "wax+")) or \
+                    (isinstance(flags, int) and bool(flags & write_flags))
+            if write:
+                check_write(path, "write")
+            else:
+                check_read(path, "read")
+            return
+
+        idx = _WRITE_PATH_EVENTS.get(event)
+        if idx is not None:
+            for i in idx:
+                if i < len(args):
+                    check_write(args[i], event, destructive=(event in _DESTRUCTIVE))
+            return
+        r_idx = _READ_PATH_EVENTS.get(event)
+        if r_idx is not None:
+            for i in r_idx:
+                if i < len(args):
+                    check_read(args[i], event)
+            return
+
+        if event in _ALWAYS_BLOCKED:
+            die(f"{event}")
+        if event in _EXEC_EVENTS:
+            need("exec", event)
+        elif event in _NET_EVENTS or event.startswith(_NET_PREFIXES):
+            need("net", event)
+        elif event.startswith("ctypes.") or event == "os.add_dll_directory":
+            need("native", event)
+        elif event.startswith("winreg."):
+            if event[7:].split("/")[0] not in _REGISTRY_READ:
+                need("registry", event)
+
+    sys.addaudithook(hook)
+
+
+def _worker_main(job_path):
+    import inspect  # imported before the jail is installed
+    with open(job_path, "r", encoding="utf-8") as f:
+        job = json.load(f)
+
+    sys.dont_write_bytecode = True
+    for stream in (sys.stdout, sys.stderr, sys.stdin):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+    os.chdir(job["cwd"])
+    _jail_install(job["policy"])  # everything below runs confined
+
+    mode = job["mode"]
+    code = 0
+
+    def load(path, name):
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def register(module, commands, env):
+        # Pick the call by signature. Catching TypeError would run register() twice
+        # when its own body raises TypeError after doing part of its work.
+        fn = module.register
+        takes_env = True
+        try:
+            params = list(inspect.signature(fn).parameters.values())
+            positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+            takes_env = any(p.kind == p.VAR_POSITIONAL for p in params) or len(positional) >= 2
+        except (TypeError, ValueError):
+            pass
+        if takes_env:
+            fn(commands, env)
+        else:
+            fn(commands)
+
+    if mode == "probe":
+        results = {}
+        for i, path in enumerate(job["files"]):
+            rec = {}
+            try:
+                module = load(path, f"klprobe_{i}")
+                if not hasattr(module, "register"):
+                    results[path] = {"error": "no register() entry point", "commands": []}
+                    continue
+                register(module, rec, job["env"])
+                results[path] = {"error": None, "commands": sorted(str(k) for k in rec)}
+            except BaseException as e:  # noqa: BLE001 - report any failure of the pack
+                results[path] = {"error": f"{type(e).__name__}: {e}", "commands": []}
+        sys.stdout.write("\n" + SENTINEL + json.dumps(results) + "\n")
+        return
+
+    if mode == "cmd":
+        def stub_for(name):
+            def stub(args):
+                print(f"{name}: cannot be called from inside another package")
+            return stub
+
+        commands = {n: stub_for(n) for n in job["names"]}
+        try:
+            module = load(job["pack"], "klpack")
+            register(module, commands, job["env"])
+            func = commands.get(job["cmd"])
+            if func is None:
+                print(f"{job['cmd']}: package does not provide this command")
+                sys.exit(1)
+            func(job["args"])
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        except KeyboardInterrupt:
+            code = 130
+        except Exception as e:  # noqa: BLE001
+            print(f"{job['cmd']}: {type(e).__name__}: {e}")
+            code = 1
+        sys.exit(code)
+
+    if mode == "script":
+        script = job["script"]
+        sys.argv = [script] + list(job["args"])
+        sys.path.insert(0, os.path.dirname(os.path.abspath(script)))
+        import runpy
+        try:
+            runpy.run_path(script, run_name="__main__")
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        except KeyboardInterrupt:
+            code = 130
+        except Exception:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            code = 1
+        sys.exit(code)
+
+
+if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == WORKER_FLAG:
+    _worker_main(sys.argv[2])
+    sys.exit(0)
+
+
+# ==============================================================================
+# Kernel starts here
+# ==============================================================================
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_HOME = os.path.join(ROOT_DIR, "root")
 BIN_DIR = os.path.join(ROOT_DIR, "usr", "bin")
 TMP_DIR = os.path.join(ROOT_DIR, "tmp")
 ETC_DIR = os.path.join(ROOT_DIR, "etc")
 CACHE_DIR = os.path.join(ROOT_DIR, "var", "cache")
 LOG_DIR = os.path.join(ROOT_DIR, "var", "log")
+MIRROR_DIR = os.path.join(ETC_DIR, "mirror")
+MIRROR_LIST_PATH = os.path.join(MIRROR_DIR, "mirror.txt")
+PERMS_PATH = os.path.join(ETC_DIR, "permissions.json")
+JAIL_CONF_PATH = os.path.join(ETC_DIR, "jail.json")
+INDEX_PATH = os.path.join(CACHE_DIR, "pack_index.json")
+PACKLIST_PATH = os.path.join(CACHE_DIR, "pack_list.json")
+BS_LOG_DIR = os.path.join(LOG_DIR, "kernel", "BS")
+LAST_LOG_PATH = os.path.join(BS_LOG_DIR, "last-logs.txt")
+ARCHIVE_KEEP = 10
+PROBE_TIMEOUT = 60
+MAX_LOOPS = 10000
+
 ver = "1.3.0"
 run = True
 username = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+SYSTEM = platform.system()
 ENV = {
     "ver": ver,
     "ROOT_DIR": ROOT_DIR,
+    "ROOT_HOME": ROOT_HOME,
     "BIN_DIR": BIN_DIR,
     "ETC_DIR": ETC_DIR,
     "CACHE_DIR": CACHE_DIR,
     "LOG_DIR": LOG_DIR,
     "username": username,
 }
-SYSTEM = platform.system()
+
+OFFICIAL_MIRROR_URL = (
+    "https://raw.githubusercontent.com/longtrinh2666/klpython-terminal/"
+    "refs/heads/mirror/mirror.json"
+)
+
+KNOWN_PERMS = {
+    "net": "access the network",
+    "exec": "start other programs (they run outside the jail)",
+    "native": "load native libraries with ctypes (can bypass the jail)",
+    "registry": "modify the Windows registry",
+}
+
 
 # ------------------------------------------------------------------------------
-# Dependencies: kiểm tra trước, chỉ pip install cái thiếu
+# Dependencies
 # ------------------------------------------------------------------------------
 def _needed_modules():
-    # {tên module để import: tên gói pip (None = thư viện chuẩn, không cài được)}
     mods = {
         "Crypto": "pycryptodome",
         "argon2": "argon2-cffi",
@@ -63,34 +357,31 @@ def _needed_modules():
 
 
 def ensure_dependencies():
-    missing = {}
-    for mod, pip_name in _needed_modules().items():
-        if importlib.util.find_spec(mod) is None:
-            missing[mod] = pip_name
-
+    missing = {m: p for m, p in _needed_modules().items() if importlib.util.find_spec(m) is None}
     if not missing:
         return
 
     unfixable = [m for m, p in missing.items() if p is None]
     if unfixable:
-        print("E: thiếu module hệ thống (không cài được bằng pip):", ", ".join(unfixable))
+        print("kernel: fatal: missing system modules (cannot be installed with pip): "
+              + ", ".join(unfixable))
         sys.exit(1)
 
     pkgs = sorted(set(missing.values()))
-    print("Thiếu các module Python:", ", ".join(pkgs))
+    print("kernel: missing Python packages: " + ", ".join(pkgs))
     while True:
-        ans = input("Cài đặt ngay? (y/n): ").strip().lower()
+        ans = input("kernel: install them now? [y/n]: ").strip().lower()
         if ans == "n":
+            print("kernel: cannot continue without required packages")
             sys.exit(1)
         if ans == "y":
             break
-        print("Chỉ nhập y hoặc n")
-
+        print("kernel: please answer 'y' or 'n'")
     try:
         subprocess.run([sys.executable, "-m", "pip", "install", *pkgs], check=True)
         importlib.invalidate_caches()
     except Exception as e:
-        print("E: cài đặt thất bại:", e)
+        print(f"kernel: fatal: package installation failed: {e}")
         sys.exit(1)
 
 
@@ -103,7 +394,6 @@ try:
 except ImportError:
     import pyreadline3 as readline  # Windows
 
-# History
 if SYSTEM == "Windows":
     histfile = os.path.join(os.environ.get("TEMP", ROOT_DIR), "myshell_history.txt")
 else:
@@ -114,51 +404,14 @@ except Exception:
     pass
 atexit.register(lambda: readline.write_history_file(histfile))
 
-if os.path.isdir(os.path.join(ROOT_DIR, "root")):
-    os.chdir(os.path.join(ROOT_DIR, "root"))
-
-# ==============================================================================
-# BS - Bin Service: config
-# ==============================================================================
-MIRROR_DIR = os.path.join(ETC_DIR, "mirror")
-HASH_CACHE_PATH = os.path.join(CACHE_DIR, "hash_cache.json")
-MIRROR_LIST_PATH = os.path.join(MIRROR_DIR, "mirror.txt")
-TRUST_STORE_PATH = os.path.join(MIRROR_DIR, "trusted.json")
-BS_LOG_DIR = os.path.join(LOG_DIR, "kernel", "BS")
-LAST_LOG_PATH = os.path.join(BS_LOG_DIR, "last-logs.txt")
-ARCHIVE_KEEP = 10
-
-OFFICIAL_MIRROR_URL = (
-    "https://raw.githubusercontent.com/longtrinh2666/klpython-terminal/"
-    "refs/heads/mirror/mirror.json"
-)
-
-ONLINE = True
-commands = {}
-VALID_HASHES_BIN = {}      # {author: {file: sha256}}
-AVAILABLE_PACKS = {}       # {file: download_url}
-MIRROR_PACK_GROUPS = {}    # {mirror_name: [packs]}
-
-BLACKLIST_MODULES = {
-    "os", "sys", "subprocess", "socket", "shutil", "ctypes", "cffi",
-    "pickle", "importlib", "multiprocessing", "threading", "requests", "urllib",
-}
-DANGEROUS_CALLS = {
-    "eval", "exec", "compile", "open", "__import__", "getattr", "setattr",
-    "delattr", "globals", "locals", "vars", "input",
-}
-DANGEROUS_ATTRS = {
-    "__subclasses__", "__globals__", "__builtins__", "__class__", "__bases__",
-    "__mro__", "__code__", "__closure__", "system", "popen",
-}
-
-# ==============================================================================
-# Logger: console kiểu systemd, file kiểu dmesg
-# ==============================================================================
 if os.name == "nt":
-    os.system("")  # bật ANSI trong cmd/PowerShell
-COLOR_ENABLED = sys.stdout.isatty()
+    os.system("")  # enable ANSI escape sequences in cmd / PowerShell
 
+
+# ==============================================================================
+# Logger: systemd-style console output, dmesg-style log files
+# ==============================================================================
+COLOR_ENABLED = sys.stdout.isatty()
 _BOOT_T0 = time.monotonic()
 _log_files = []
 _archive_path = None
@@ -169,7 +422,6 @@ _LEVELS = {
     "WARN": (" WARN ", "33"),
     "FAIL": ("FAILED", "31"),
     "DENY": (" DENY ", "1;31"),
-    "SAND": (" SAND ", "35"),
 }
 
 
@@ -218,10 +470,9 @@ def init_logging():
         print(f"[ WARN ] bs.log: cannot open log files: {e}")
 
 
-def flog(level: str, unit: str, msg: str):
-    """Chỉ ghi vào file log, không in ra màn hình."""
-    elapsed = time.monotonic() - _BOOT_T0
-    line = f"[{elapsed:12.6f}] [{level:<4}] [{unit}] {msg}\n"
+def flog(level, unit, msg):
+    """Write to the log files only."""
+    line = f"[{time.monotonic() - _BOOT_T0:12.6f}] [{level:<4}] [{unit}] {msg}\n"
     for f in _log_files:
         try:
             f.write(line)
@@ -230,447 +481,1086 @@ def flog(level: str, unit: str, msg: str):
             pass
 
 
-def klog(level: str, unit: str, msg: str):
-    """In ra màn hình và ghi vào file log."""
+def klog(level, unit, msg):
+    """Print to the console and write to the log files."""
     inner, color = _LEVELS.get(level, ("  ??  ", "0"))
     tag = f"[\033[{color}m{inner}\033[0m]" if COLOR_ENABLED else f"[{inner}]"
     print(f"{tag} {unit}: {msg}")
     flog(level, unit, msg)
-    
-COMMAND_SOURCE = {}   # {tên lệnh: file pack đã đăng ký}
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-EXEC_LOG_LIMIT = 20000  # tối đa ký tự output chép vào log cho mỗi lệnh
 
 
-class _Tee:
-    """Vừa in ra màn hình thật, vừa giữ bản sao để ghi log."""
-    def __init__(self, real):
-        self._real = real
-        self._buf = []
-        self._size = 0
-
-    def write(self, s):
-        n = self._real.write(s)
-        if self._size < EXEC_LOG_LIMIT:
-            self._buf.append(s)
-            self._size += len(s)
-        return n
-
-    def flush(self):
-        self._real.flush()
-
-    def getvalue(self):
-        return "".join(self._buf)
-
-    def __getattr__(self, name):   # isatty, fileno, encoding... cho curses/input
-        return getattr(self._real, name)
-
-
-def run_command(cmd: str, args: list):
-    src = COMMAND_SOURCE.get(cmd, "unknown")
-    flog("INFO", "bs.exec", f"running {cmd} command from {src}")
-
-    real = sys.stdout
-    tee = _Tee(real)
-    sys.stdout = tee
-    t0 = time.monotonic()
-    err = None
-    exit_exc = None
-    try:
-        commands[cmd](args)
-    except SystemExit as e:
-        exit_exc = e
-    except KeyboardInterrupt:
-        print()
-        err = "interrupted"
-    except Exception as e:
-        err = f"{type(e).__name__}: {e}"
-    finally:
-        sys.stdout = real
-
-    out = _ANSI_RE.sub("", tee.getvalue()).replace("\r\n", "\n").rstrip("\n")
-    if tee._size >= EXEC_LOG_LIMIT:
-        out += "\n... (output truncated in log)"
-
-    if err:
-        klog("FAIL", f"cmd.{cmd}", err)          # hiện ra màn hình + ghi log
-        flog("FAIL", "bs.exec", f"{src}: {err}")
-    else:
-        flog("OK", "bs.exec", f"{src}: \n{out}" if out else f"{src}: (no output)")
-    flog("INFO", "bs.exec", f"done ({(time.monotonic() - t0) * 1000:.0f} ms)")
-
-    if exit_exc:
-        raise exit_exc
-    
-def _call_register(fn, fname: str):
-    before = dict(commands)
-    try:
-        fn(commands, ENV)
-    except TypeError:
-        fn(commands)
-    for k, v in commands.items():
-        if k not in before or before[k] is not v:
-            COMMAND_SOURCE[k] = fname
 # ==============================================================================
-# Hash / cache / trust
+# Small JSON helpers
 # ==============================================================================
-def get_normalized_sha256(file_path: str) -> str:
-    """Chuẩn hóa CRLF/LF + khoảng trắng đầu cuối rồi mới băm SHA-256."""
-    try:
-        with open(file_path, "rb") as f:
-            content = f.read().decode("utf-8", errors="ignore")
-    except Exception:
-        content = ""
-    content = content.replace("\r\n", "\n").strip()
-    return hashlib.sha256(content.encode("utf-8")).hexdigest()
-
-
-def _merge_hashes(data: dict, override: bool = False) -> int:
-    count = 0
-    for author, files in data.items():
-        if not isinstance(files, dict):
-            continue
-        slot = VALID_HASHES_BIN.setdefault(author, {})
-        for fname, h in files.items():
-            if override or fname not in slot:
-                slot[fname] = h
-                count += 1
-    return count
-
-
-def save_hash_cache():
-    """Chỉ lưu hash lấy từ mirror (chưa trộn trusted.json)."""
-    try:
-        os.makedirs(os.path.dirname(HASH_CACHE_PATH), exist_ok=True)
-        with open(HASH_CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(VALID_HASHES_BIN, f, indent=2)
-        total = sum(len(v) for v in VALID_HASHES_BIN.values())
-        klog("OK", "bs.cache", f"hash cache written ({total} entries)")
-    except Exception as e:
-        klog("FAIL", "bs.cache", f"cannot write hash cache: {e}")
-
-
-def _load_json_hashes(path: str, override: bool) -> None:
-    name = os.path.basename(path)
-    if not os.path.exists(path):
-        klog("INFO", "bs.cache", f"{name} not found, skipping")
-        return
+def _load_json(path, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
-            count = _merge_hashes(json.load(f), override=override)
-        klog("OK", "bs.cache", f"loaded {name} ({count} entries)")
-    except Exception as e:
-        klog("FAIL", "bs.cache", f"cannot read {name}: {e}")
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
 
 
-def load_offline_hashes():
-    _load_json_hashes(HASH_CACHE_PATH, override=False)
+def _save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
 
 
-def load_trust_store():
-    """trusted.json luôn được nạp (cả online lẫn offline), ghi đè mirror."""
-    _load_json_hashes(TRUST_STORE_PATH, override=True)
+# ==============================================================================
+# Pack metadata (read statically, the pack is never executed to get it)
+# ==============================================================================
+def _norm_perms(value):
+    if isinstance(value, str):
+        items = re.split(r"[\s,]+", value.strip())
+    elif isinstance(value, (list, tuple, set)):
+        items = [str(x) for x in value]
+    else:
+        items = []
+    here = SYSTEM.lower()
+    out = []
+    for item in items:
+        name, _, plat = item.partition(":")  # "native:windows" applies to Windows only
+        if plat and plat.lower() != here:
+            continue
+        if name in KNOWN_PERMS and name not in out:
+            out.append(name)
+    return out
 
 
-def extract_bin_author(file_path: str) -> str:
+def read_pack_meta(path):
+    """Return (meta, error). Parsing only, no code from the pack is run."""
+    meta = {"author": "unknown", "version": "n/a", "description": "n/a", "permissions": []}
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            for line in f:
-                s = line.strip()
-                if s.startswith("author") or s.startswith("cfs_author"):
-                    parts = s.split("=")
-                    if len(parts) > 1:
-                        return parts[1].strip().strip('"').strip("'")
-    except Exception:
-        pass
-    return "unknown"
-
-
-def scan_malicious(file_path: str) -> list:
-    """Quét AST. Trả về danh sách lý do; rỗng = sạch."""
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             tree = ast.parse(f.read())
     except SyntaxError as e:
-        return [f"syntax error: {e}"]
-    except Exception as e:
-        return [f"unreadable: {e}"]
+        return meta, f"syntax error: {e.msg} (line {e.lineno})"
+    except (OSError, UnicodeDecodeError) as e:
+        return meta, f"unreadable: {e}"
 
-    reasons = []
+    for node in tree.body:
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)):
+            continue
+        key = node.targets[0].id
+        if key == "cfs_author":
+            key = "author"
+        if key not in meta:
+            continue
+        try:
+            value = ast.literal_eval(node.value)
+        except (ValueError, SyntaxError):
+            continue
+        meta[key] = _norm_perms(value) if key == "permissions" else str(value)
+    return meta, None
+
+
+_RISKY_IMPORTS = {"subprocess", "socket", "ctypes", "cffi", "urllib", "requests", "http",
+                  "ftplib", "smtplib", "shutil", "pickle", "multiprocessing", "winreg"}
+
+
+def static_notes(path):
+    """Advisory list of risky constructs. Information only, never a gate."""
+    notes = set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                if a.name.split(".")[0] in BLACKLIST_MODULES:
-                    reasons.append(f"import {a.name}")
+                if a.name.split(".")[0] in _RISKY_IMPORTS:
+                    notes.add(f"imports {a.name.split('.')[0]}")
         elif isinstance(node, ast.ImportFrom):
-            if node.module and node.module.split(".")[0] in BLACKLIST_MODULES:
-                reasons.append(f"from {node.module} import ...")
+            if node.module and node.module.split(".")[0] in _RISKY_IMPORTS:
+                notes.add(f"imports {node.module.split('.')[0]}")
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in DANGEROUS_CALLS:
-                reasons.append(f"call {node.func.id}()")
-        elif isinstance(node, ast.Attribute) and node.attr in DANGEROUS_ATTRS:
-            reasons.append(f"access .{node.attr}")
-    return sorted(set(reasons))
+            if node.func.id in ("eval", "exec", "compile", "__import__"):
+                notes.add(f"calls {node.func.id}()")
+    return sorted(notes)
 
 
-def trust_file(fname: str, force: bool = False):
-    """Ghi hash file local vào trusted.json. force=True bỏ qua scanner (cần xác nhận)."""
-    path = os.path.join(BIN_DIR, fname)
-    if not os.path.isfile(path):
-        klog("FAIL", "bs.trust", f"{fname}: no such file")
-        return False
+def _stem(fname):
+    s = re.sub(r"-\d+(?:\.\d+)*\.py$", "", fname)
+    return s if s != fname else (fname[:-3] if fname.endswith(".py") else fname)
 
-    reasons = scan_malicious(path)
-    if reasons:
-        if not force:
-            klog("DENY", "bs.trust", f"{fname}: refused, scanner flagged: {', '.join(reasons)}")
-            klog("INFO", "bs.trust", f"read the code, then use 'bin trust {fname} --force' if you accept the risk")
-            return False
-        print(f"Scanner flagged {fname}: {', '.join(reasons)}")
-        if input("Bạn đã đọc code và muốn trust file này? (yes/no): ").strip().lower() != "yes":
-            klog("INFO", "bs.trust", f"{fname}: cancelled")
-            return False
 
-    author = extract_bin_author(path)
-    h = get_normalized_sha256(path)
+# ==============================================================================
+# Permissions store and jail policy
+# ==============================================================================
+def load_permissions():
+    data = _load_json(PERMS_PATH, {})
+    return data if isinstance(data, dict) else {}
+
+
+def save_permissions(data):
+    _save_json(PERMS_PATH, data)
+
+
+def load_jail_conf():
+    conf = {"writable": [], "read_anywhere": False, "read_extra": [],
+            "timeout_seconds": 0, "memory_mb": 2048, "output_mb": 16}
+    data = _load_json(JAIL_CONF_PATH, {})
+    if isinstance(data, dict):
+        for key in conf:
+            if key in data:
+                conf[key] = data[key]
+    return conf
+
+
+def build_policy(perms, hint):
+    conf = load_jail_conf()
+    write = [ROOT_HOME, TMP_DIR] + [p for p in conf["writable"] if isinstance(p, str)]
+    read = [ROOT_HOME, TMP_DIR, ROOT_DIR, sys.prefix, sys.base_prefix, sys.exec_prefix]
+    read += [p for p in sys.path if p and os.path.exists(p)]
+    read += [p for p in conf["read_extra"] if isinstance(p, str)]
+    # Logs hold every command the user typed and the permission store lists grants:
+    # packs (especially ones granted 'net') must not read them.
+    private = [LOG_DIR, PERMS_PATH]
+    return {
+        "perms": list(perms),
+        "hint": hint,
+        "write": write,
+        "read": read,
+        "deny_read": private,
+        "read_any": bool(conf["read_anywhere"]),
+    }
+
+
+# ==============================================================================
+# Worker launcher
+# ==============================================================================
+_SECRET_RE = re.compile(r"(TOKEN|SECRET|PASSW|API[_-]?KEY|CREDENTIAL|PRIVATE[_-]?KEY)", re.I)
+EXEC_LOG_LIMIT = 20000
+
+
+def _child_env():
+    env = {k: v for k, v in os.environ.items() if not _SECRET_RE.search(k)}
+    env["TEMP"] = env["TMP"] = env["TMPDIR"] = TMP_DIR
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["KLPYTHON_JAIL"] = "1"
+    return env
+
+
+def _kill_tree(pid):
+    """Kill a process and everything it started."""
     try:
-        store = {}
-        if os.path.exists(TRUST_STORE_PATH):
-            with open(TRUST_STORE_PATH, "r", encoding="utf-8") as f:
-                store = json.load(f)
-        os.makedirs(os.path.dirname(TRUST_STORE_PATH), exist_ok=True)
-        store.setdefault(author, {})[fname] = h
-        with open(TRUST_STORE_PATH, "w", encoding="utf-8") as f:
-            json.dump(store, f, indent=2)
-        VALID_HASHES_BIN.setdefault(author, {})[fname] = h
-        klog("OK", "bs.trust", f"{fname}: added to trust store (author={author})")
+        import psutil
+        parent = psutil.Process(pid)
+        victims = parent.children(recursive=True) + [parent]
+        for v in victims:
+            try:
+                v.kill()
+            except psutil.Error:
+                pass
+    except Exception:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
+def _watchdog(proc, state, stop, timeout, memory_mb):
+    """Enforce the wall-clock and memory limits from a helper thread."""
+    psproc = None
+    if memory_mb:
+        try:
+            import psutil
+            psproc = psutil.Process(proc.pid)
+        except Exception:
+            psproc = None
+    started = time.monotonic()
+    while not stop.wait(0.25):
+        if timeout and time.monotonic() - started > timeout:
+            state["reason"] = (124, f"exceeded the time limit ({timeout}s)")
+        elif psproc is not None:
+            try:
+                rss = psproc.memory_info().rss
+                for child in psproc.children(recursive=True):
+                    rss += child.memory_info().rss
+                if rss > memory_mb * 1024 * 1024:
+                    state["reason"] = (125, f"exceeded the memory limit ({memory_mb} MB)")
+            except Exception:
+                pass
+        if "reason" in state:
+            _kill_tree(proc.pid)
+            return
+
+
+def run_worker(job, stream=True, timeout=None):
+    """Run a job in a confined child process. Returns (exit_code, output_text).
+
+    Limits (etc/jail.json): timeout_seconds, memory_mb, output_mb. A job that
+    breaks one is killed together with everything it started; exit code 124 is a
+    timeout and 125 a memory/output limit. `timeout` overrides the config value.
+    """
+    import threading
+    conf = load_jail_conf()
+    limit_time = timeout if timeout is not None else int(conf.get("timeout_seconds") or 0)
+    limit_mem = int(conf.get("memory_mb") or 0)
+    limit_out = int(conf.get("output_mb") or 0) * 1024 * 1024
+
+    os.makedirs(TMP_DIR, exist_ok=True)
+    fd, job_path = tempfile.mkstemp(prefix="job-", suffix=".json", dir=TMP_DIR)
+    out = []
+    size = 0
+    total = 0
+    state = {}
+    stop = threading.Event()
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(job, f)
+        argv = [sys.executable, "-u", "-B", "-E", "-X", "utf8",
+                os.path.abspath(__file__), WORKER_FLAG, job_path]
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                env=_child_env(), cwd=job["cwd"])
+        watcher = threading.Thread(target=_watchdog, args=(proc, state, stop, limit_time, limit_mem),
+                                   daemon=True)
+        watcher.start()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        try:
+            while True:
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if limit_out and total > limit_out and "reason" not in state:
+                    state["reason"] = (125, f"exceeded the output limit ({limit_out // 1048576} MB)")
+                    _kill_tree(proc.pid)
+                    break
+                text = decoder.decode(chunk)
+                if stream:
+                    sys.stdout.write(text)
+                    sys.stdout.flush()
+                if size < EXEC_LOG_LIMIT or not stream:
+                    out.append(text)
+                    size += len(text)
+        except KeyboardInterrupt:
+            print()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                _kill_tree(proc.pid)
+        finally:
+            stop.set()
+        try:
+            rc = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc.pid)
+            rc = -9
+        if "reason" in state:
+            code, why = state["reason"]
+            print(f"\nkernel: terminated: {why}")
+            flog("DENY", "bs.limit", why)
+            rc = code
+        return rc, "".join(out)
+    finally:
+        stop.set()
+        try:
+            os.remove(job_path)
+        except OSError:
+            pass
+
+
+# ==============================================================================
+# Package index (which command lives in which pack)
+# ==============================================================================
+PACKS = {}            # fname -> {"path", "meta", "commands", "error"}
+COMMAND_OWNER = {}    # command -> fname
+BUILTINS = {}         # command -> callable(args)
+AVAILABLE_PACKS = {}  # fname -> download URL (from mirrors)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def all_command_names():
+    return sorted(set(BUILTINS) | set(COMMAND_OWNER))
+
+
+def _probe_run(files):
+    """One jailed probe worker for several packs. Returns (results or None, failure detail)."""
+    job = {
+        "mode": "probe", "files": files, "env": dict(ENV), "cwd": ROOT_HOME,
+        "policy": build_policy([], "probe"),
+    }
+    rc, out = run_worker(job, stream=False, timeout=PROBE_TIMEOUT)
+    for line in reversed(out.splitlines()):
+        if line.startswith(SENTINEL):
+            try:
+                return json.loads(line[len(SENTINEL):]), ""
+            except ValueError:
+                break
+    if rc == 124:
+        return None, f"probe timed out after {PROBE_TIMEOUT}s (endless loop while importing?)"
+    lines = [l for l in out.strip().splitlines() if l.strip() and not l.startswith("kernel: terminated")]
+    return None, lines[-1] if lines else f"exit status {rc}"
+
+
+def probe_packs(files):
+    """Learn which commands each pack registers, by importing it inside the jail.
+
+    All packs are probed in one worker first (fast). If that worker dies or hangs,
+    the packs are probed one by one so a single bad pack cannot take the others down.
+    """
+    results, detail = _probe_run(files)
+    if results is not None:
+        return results
+    if len(files) == 1:
+        return {files[0]: {"error": f"probe failed: {detail}", "commands": []}}
+
+    klog("WARN", "bs.index", f"probe of {len(files)} packages failed ({detail}); probing one by one")
+    merged = {}
+    for path in files:
+        one, why = _probe_run([path])
+        merged.update(one if one is not None else
+                      {path: {"error": f"probe failed: {why}", "commands": []}})
+    return merged
+
+
+def load_bin_commands(sync=True, retry_failed=False):
+    """Scan usr/bin, probe changed packs, rebuild the command table.
+
+    Probe results (including failures) are cached per file by mtime and size, so a
+    broken pack is not re-probed, and cannot stall boot again, until the file changes.
+    retry_failed=True ignores cached failures (used by 'bin reload').
+    """
+    init_logging()
+    klog("INFO", "bs.core", f"KLPython Bin Service starting (kernel {ver}, jail edition)")
+    for d in (BIN_DIR, ROOT_HOME, TMP_DIR, ETC_DIR, CACHE_DIR):
+        os.makedirs(d, exist_ok=True)
+    if not os.path.exists(JAIL_CONF_PATH):
+        try:
+            _save_json(JAIL_CONF_PATH, {"writable": [], "read_anywhere": False, "read_extra": [],
+                                        "timeout_seconds": 0, "memory_mb": 2048, "output_mb": 16})
+        except OSError:
+            pass
+
+    PACKS.clear()
+    COMMAND_OWNER.clear()
+    klog("INFO", "bs.jail", f"root's home: {ROOT_HOME}")
+
+    if sync:
+        load_mirrors()
+    else:
+        if not AVAILABLE_PACKS:
+            load_cached_packlist()
+        klog("INFO", "bs.mirror",
+             f"offline: {len(AVAILABLE_PACKS)} packages in the cached list (run 'bin update' to refresh)")
+
+    cache = _load_json(INDEX_PATH, {})
+    cache = cache if isinstance(cache, dict) else {}
+    new_cache = {}
+    todo = []
+
+    for fname in sorted(os.listdir(BIN_DIR)):
+        if not fname.endswith(".py"):
+            continue
+        path = os.path.join(BIN_DIR, fname)
+        meta, err = read_pack_meta(path)
+        try:
+            st = os.stat(path)
+            stamp = [st.st_mtime_ns, st.st_size]
+        except OSError:
+            continue
+        PACKS[fname] = {"path": path, "meta": meta, "commands": [], "error": err}
+        if err:
+            continue
+        entry = cache.get(fname)
+        if entry and entry.get("stamp") == stamp and (entry.get("error") is None or not retry_failed):
+            PACKS[fname]["commands"] = entry.get("commands", [])
+            PACKS[fname]["error"] = entry.get("error")
+            new_cache[fname] = entry
+        else:
+            todo.append((fname, path, stamp))
+
+    if todo:
+        klog("INFO", "bs.index", f"probing {len(todo)} new or changed package(s) in the jail")
+        results = probe_packs([p for _, p, _ in todo])
+        for fname, path, stamp in todo:
+            res = results.get(path, {"error": "no probe result", "commands": []})
+            PACKS[fname]["commands"] = res["commands"]
+            PACKS[fname]["error"] = res["error"]
+            new_cache[fname] = {"stamp": stamp, "commands": res["commands"], "error": res["error"]}
+    try:
+        _save_json(INDEX_PATH, new_cache)
+    except OSError:
+        pass
+
+    granted_all = load_permissions()
+    loaded = failed = warned = 0
+    for fname in sorted(PACKS):
+        pack = PACKS[fname]
+        if pack["error"]:
+            klog("FAIL", "bs.load", f"{fname}: {pack['error']}")
+            failed += 1
+            continue
+
+        usable = []
+        for cmd in pack["commands"]:
+            if cmd in BUILTINS:
+                flog("INFO", "bs.load", f"{fname}: '{cmd}' is a kernel builtin, package copy ignored")
+            elif cmd in COMMAND_OWNER:
+                klog("WARN", "bs.load", f"{fname}: '{cmd}' already provided by {COMMAND_OWNER[cmd]}, skipped")
+            else:
+                COMMAND_OWNER[cmd] = fname
+                usable.append(cmd)
+        if not usable:
+            flog("INFO", "bs.load", f"{fname}: superseded by kernel builtins, nothing to load")
+            continue
+
+        asked = pack["meta"]["permissions"]
+        missing = [p for p in asked if p not in granted_all.get(fname, [])]
+        if missing:
+            klog("WARN", "bs.guard",
+                 f"{fname}: wants {', '.join(missing)} (not granted, run 'bin allow {_stem(fname)}')")
+            warned += 1
+        klog("OK", "bs.load", f"{fname}: {', '.join(sorted(usable))} (jailed, author={pack['meta']['author']})")
+        loaded += 1
+
+    klog("INFO", "bs.core",
+         f"summary: packages={loaded} commands={len(COMMAND_OWNER)} builtins={len(BUILTINS)} "
+         f"needing-grant={warned} failed={failed}")
+    klog("OK", "bs.core", "bin service ready")
+    klog("INFO", "bs.log", f"log file: {LAST_LOG_PATH}")
+    if _archive_path:
+        klog("INFO", "bs.log", f"archive: {_archive_path}")
+
+
+def reload_bin(sync=False, retry_failed=False):
+    load_bin_commands(sync=sync, retry_failed=retry_failed)
+
+
+# ==============================================================================
+# Running a pack command
+# ==============================================================================
+def run_pack_command(cmd, args):
+    fname = COMMAND_OWNER[cmd]
+    pack = PACKS[fname]
+    granted = set(load_permissions().get(fname, []))
+    effective = sorted(set(pack["meta"]["permissions"]) & granted)
+
+    job = {
+        "mode": "cmd", "pack": pack["path"], "cmd": cmd, "args": list(args),
+        "env": dict(ENV), "cwd": os.getcwd() if os.path.isdir(os.getcwd()) else ROOT_HOME,
+        "names": all_command_names(),
+        "policy": build_policy(effective, f"run 'bin allow {_stem(fname)}'"),
+    }
+    flog("INFO", "bs.exec", f"running '{cmd}' from {fname} [grants: {', '.join(effective) or 'none'}]")
+    t0 = time.monotonic()
+    rc, output = run_worker(job, stream=True)
+    ms = (time.monotonic() - t0) * 1000
+
+    text = _ANSI_RE.sub("", output).replace("\r\n", "\n").rstrip("\n")
+    if len(output) >= EXEC_LOG_LIMIT:
+        text += "\n... (output truncated in log)"
+
+    if rc == 126:
+        flog("DENY", "bs.jail", f"'{cmd}' from {fname} was terminated by the jail")
+        flog("DENY", "bs.exec", f"{fname}: \n{text}" if text else f"{fname}: (no output)")
+    elif rc == 0:
+        flog("OK", "bs.exec", f"{fname}: \n{text}" if text else f"{fname}: (no output)")
+    else:
+        flog("FAIL", "bs.exec", f"{fname}: exit status {rc}\n{text}")
+    flog("INFO", "bs.exec", f"'{cmd}' finished in {ms:.0f} ms (status {rc})")
+
+
+def dispatch(cmd, args):
+    if cmd in BUILTINS:
+        BUILTINS[cmd](args)
+    elif cmd in COMMAND_OWNER:
+        run_pack_command(cmd, args)
+    else:
+        print(f"{cmd}: command not found")
+        flog("WARN", "shell", f"{cmd}: command not found")
+
+
+# ==============================================================================
+# Shell helpers and builtins
+# ==============================================================================
+def split_line(line):
+    # POSIX mode would swallow the backslashes of Windows paths.
+    posix = os.name != "nt"
+    parts = shlex.split(line, posix=posix)
+    if not posix:
+        parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'" else p for p in parts]
+    return parts
+
+
+def builtin(*names):
+    def deco(fn):
+        for n in names:
+            BUILTINS[n] = fn
+        return fn
+    return deco
+
+
+@builtin("cd")
+def b_cd(args):
+    if not args:
+        print(os.getcwd())
+        return
+    raw_target = " ".join(args).strip()
+    target = ROOT_DIR if raw_target in ("/", "\\") else raw_target
+    try:
+        os.chdir(os.path.expanduser(target))
+    except FileNotFoundError:
+        print(f"cd: {raw_target}: No such file or directory")
+    except NotADirectoryError:
+        print(f"cd: {raw_target}: Not a directory")
+    except PermissionError:
+        print(f"cd: {raw_target}: Permission denied")
+    except OSError as e:
+        print(f"cd: {raw_target}: {e.strerror or e}")
+
+
+@builtin("pwd")
+def b_pwd(args):
+    print(os.getcwd())
+
+
+_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+@builtin("export")
+def b_export(args):
+    if not args:
+        for key in sorted(ENV):
+            print(f"{key}={ENV[key]}")
+        return
+    for item in args:
+        if "=" not in item:
+            print(f"export: '{item}': expected VAR=value")
+            continue
+        key, value = item.split("=", 1)
+        if not _NAME_RE.match(key):
+            print(f"export: '{key}': not a valid identifier")
+            continue
+        os.environ[key] = value
+        ENV[key] = value
+
+
+@builtin("read")
+def b_read(args):
+    prompt, names, i = "", [], 0
+    while i < len(args):
+        if args[i] == "-p" and i + 1 < len(args):
+            prompt, i = args[i + 1], i + 2
+        else:
+            names.append(args[i])
+            i += 1
+    names = names or ["REPLY"]
+    try:
+        line = input(prompt)
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return
+    values = line.split(None, len(names) - 1)
+    for idx, name in enumerate(names):
+        value = values[idx] if idx < len(values) else ""
+        ENV[name] = value
+        os.environ[name] = value
+
+
+@builtin("exit")
+def b_exit(args):
+    global run
+    if args:
+        try:
+            int(args[0])
+        except ValueError:
+            print(f"exit: {args[0]}: numeric argument required")
+            return
+    print("exit")
+    run = False
+
+
+# ------------------------------ script engine (.kl) ----------------------------
+_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_VAR_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_TRUE = ("true", "1", "yes", "on")
+_FALSE = ("false", "0", "no", "off", "")
+
+
+def _number(text):
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def eval_condition(raw):
+    cond = raw.strip()
+    if cond.lower() in _TRUE:
         return True
-    except Exception as e:
-        klog("FAIL", "bs.trust", f"{fname}: cannot update trust store: {e}")
+    if cond.lower() in _FALSE:
+        return False
+    # whole variable names only; unknown variables become empty, like a shell
+    cond = _VAR_RE.sub(lambda m: str(ENV.get(m.group(1) or m.group(2), "")), cond)
+    low = cond.strip().lower()
+    if low in _TRUE:
+        return True
+    if low in _FALSE:
+        return False
+    for op in ("==", "!=", ">=", "<=", ">", "<"):
+        if op in cond:
+            left, right = (s.strip().strip("\"'") for s in cond.split(op, 1))
+            ln, rn = _number(left), _number(right)
+            if ln is not None and rn is not None:
+                left, right = ln, rn
+            try:
+                return {"==": left == right, "!=": left != right, ">": left > right,
+                        "<": left < right, ">=": left >= right, "<=": left <= right}[op]
+            except TypeError:
+                return False
+    return False
+
+
+def _strip_colon(text):
+    text = text.strip()
+    return text[:-1].rstrip() if text.endswith(":") else text
+
+
+def _collect_block(lines, i):
+    body = []
+    while i < len(lines):
+        raw = lines[i].rstrip("\r\n")
+        if not raw.strip():
+            i += 1
+            continue
+        if raw.startswith("    "):
+            body.append(raw[4:])
+        elif raw.startswith("\t"):
+            body.append(raw[1:])
+        else:
+            break
+        i += 1
+    return body, i
+
+
+def execute_lines(lines):
+    """Run script lines. Returns 'break', 'continue' or None."""
+    i = 0
+    while i < len(lines):
+        s = lines[i].strip()
+        if not s or s.startswith("#"):
+            i += 1
+            continue
+        if s in ("break", "continue"):
+            return s
+        if s.startswith("elif ") or s in ("else", "else:"):
+            print(f"script: syntax error near '{s.split()[0].rstrip(':')}' without a matching if")
+            i += 1
+            continue
+
+        if s.startswith("if "):
+            cond = _strip_colon(s[3:])
+            body, i = _collect_block(lines, i + 1)
+            elifs, else_block = [], None
+            while i < len(lines):
+                nxt = lines[i].strip()
+                if not nxt or nxt.startswith("#"):
+                    i += 1
+                elif nxt.startswith("elif "):
+                    e_body, i = _collect_block(lines, i + 1)
+                    elifs.append((_strip_colon(nxt[5:]), e_body))
+                elif nxt in ("else:", "else"):
+                    else_block, i = _collect_block(lines, i + 1)
+                else:
+                    break
+            chosen = None
+            if eval_condition(cond):
+                chosen = body
+            else:
+                for e_cond, e_body in elifs:
+                    if eval_condition(e_cond):
+                        chosen = e_body
+                        break
+                else:
+                    chosen = else_block
+            if chosen:
+                sig = execute_lines(chosen)
+                if sig:
+                    return sig
+            continue
+
+        if s.startswith("while "):
+            cond = _strip_colon(s[6:])
+            body, i = _collect_block(lines, i + 1)
+            count = 0
+            while eval_condition(cond):
+                if count >= MAX_LOOPS:
+                    print(f"script: loop limit ({MAX_LOOPS}) reached, stopping")
+                    break
+                if execute_lines(body) == "break":
+                    break
+                count += 1
+            continue
+
+        if _ASSIGN_RE.match(s):
+            key, value = s.split("=", 1)
+            try:
+                value = " ".join(split_line(value))
+            except ValueError:
+                value = value.strip()
+            ENV[key.strip()] = value
+            os.environ[key.strip()] = value
+            i += 1
+            continue
+
+        try:
+            parts = split_line(s)
+        except ValueError as e:
+            print(f"script: syntax error: {e}")
+            i += 1
+            continue
+        if parts:
+            dispatch(parts[0].lower(), parts[1:])
+        i += 1
+    return None
+
+
+@builtin("if", "while")
+def b_flow(args):
+    print("if/while: only valid inside .kl scripts (run <file>.kl)")
+
+
+# ------------------------------------ run -------------------------------------
+def _shebang_kind(filename):
+    try:
+        with open(filename, "r", encoding="utf-8", errors="ignore") as f:
+            for _ in range(5):
+                line = f.readline()
+                if not line:
+                    break
+                s = line.strip()
+                if s.startswith("#!"):
+                    sb = s[2:].strip().lower()
+                    if "bash" in sb or sb in ("/bin/sh", "sh"):
+                        return "shell"
+                    if "bin/run" in sb or sb.endswith("/run"):
+                        return "kl"
+                    if "python" in sb:
+                        return "python"
+    except OSError:
+        pass
+    return None
+
+
+def _confirm(question):
+    try:
+        return input(f"{question} [y/N] ").strip().lower() == "y"
+    except (EOFError, KeyboardInterrupt):
+        print()
         return False
 
 
-def verify_bin_file(file_path: str, author: str) -> bool:
-    fname = os.path.basename(file_path)
-    expected = VALID_HASHES_BIN.get(author, {}).get(fname)
-    if expected is None:
-        return False
-    got = get_normalized_sha256(file_path)
-    if got != expected:
-        klog("DENY", "bs.verify", f"{fname}: checksum mismatch")
-        klog("INFO", "bs.verify", f"{fname}: computed = {got}")
-        klog("INFO", "bs.verify", f"{fname}: expected = {expected}")
-        return False
-    return True
+@builtin("run", "bash", "./")
+def b_run(args):
+    rest = list(args)
+    flags = set()
+    while rest and rest[0] in ("--net", "--exec", "--native"):
+        flags.add(rest.pop(0)[2:])
+    if not rest:
+        print("usage: run [--net] [--exec] [--native] <file> [args...]")
+        print("  .py runs confined to the jail; the flags grant that run extra permissions")
+        print("  .kl runs in the shell; .sh .bat .exe .com run natively (outside the jail)")
+        return
+
+    filename, extra = rest[0], rest[1:]
+    if not os.path.exists(filename):
+        print(f"run: {filename}: No such file or directory")
+        return
+    if os.path.isdir(filename):
+        print(f"run: {filename}: Is a directory")
+        return
+
+    ext = os.path.splitext(filename)[1].lower()
+    kind = _shebang_kind(filename)
+    try:
+        if kind == "kl" or ext == ".kl":
+            with open(filename, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            sig = execute_lines(lines)
+            if sig:
+                print(f"run: '{sig}' used outside of a loop")
+            return
+
+        if kind == "python" or ext == ".py":
+            job = {
+                "mode": "script", "script": os.path.abspath(filename), "args": extra,
+                "env": dict(ENV), "cwd": os.getcwd(),
+                "policy": build_policy(sorted(flags), "re-run with --net / --exec / --native"),
+            }
+            flog("INFO", "bs.exec", f"run {filename} [grants: {', '.join(sorted(flags)) or 'none'}]")
+            rc, output = run_worker(job, stream=True)
+            text = _ANSI_RE.sub("", output).rstrip("\n")
+            flog("DENY" if rc == 126 else "INFO", "bs.exec", f"{filename}: status {rc}\n{text}")
+            if rc not in (0, 126):
+                print(f"run: {filename}: exited with status {rc}")
+            return
+
+        native = None
+        if kind == "shell" or ext == ".sh":
+            native = ["bash", filename] if SYSTEM in ("Linux", "Darwin") else None
+            if native is None:
+                print("run: shell scripts are not supported on this operating system")
+                return
+        elif ext in (".exe", ".com") and SYSTEM == "Windows":
+            native = [filename]
+        elif ext in (".bat", ".cmd") and SYSTEM == "Windows":
+            native = ["cmd", "/c", filename]
+        else:
+            print(f"run: {filename}: unsupported or unrecognized file type")
+            return
+
+        if "exec" not in flags and not _confirm(
+                f"run: '{filename}' is a native program and runs OUTSIDE the jail. Continue?"):
+            print("run: cancelled")
+            return
+        flog("INFO", "bs.exec", f"native run: {' '.join(native)}")
+        proc = subprocess.run(native + extra)
+        if proc.returncode != 0:
+            print(f"run: {filename}: exited with status {proc.returncode}")
+
+    except FileNotFoundError as e:
+        print(f"run: {e.filename or filename}: command not found")
+    except OSError as e:
+        print(f"run: {filename}: {e.strerror or e}")
 
 
 # ==============================================================================
-# Mirrors
+# Mirrors (package list only, no per-file checksums)
 # ==============================================================================
-def _to_raw(url: str) -> str:
+_PACK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.py$")
+_WIN_RESERVED = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+
+
+def valid_pack_name(name):
+    """A package name must be a plain file name: no directories, drives, streams or device names."""
+    if not isinstance(name, str) or not _PACK_NAME_RE.match(name) or ".." in name:
+        return False
+    return name.split(".")[0].lower() not in _WIN_RESERVED
+
+
+def _clean_pack_map(mapping, source):
+    clean = {}
+    for fname, url in mapping.items():
+        if valid_pack_name(fname) and isinstance(url, str) and url.lower().startswith(("https://", "http://")):
+            clean[fname] = url
+        else:
+            klog("WARN", "bs.mirror", f"{source}: ignoring unsafe package entry {str(fname)[:60]!r}")
+    return clean
+
+
+def load_cached_packlist():
+    cached = _load_json(PACKLIST_PATH, {})
+    AVAILABLE_PACKS.clear()
+    if isinstance(cached, dict) and cached:
+        AVAILABLE_PACKS.update(_clean_pack_map(cached, "cache"))
+    return len(AVAILABLE_PACKS)
+
+
+def _to_raw(url):
     if "github.com" in url and "/blob/" in url:
         return url.replace("github.com", "raw.githubusercontent.com").replace("/blob/", "/")
     return url
 
 
 def load_mirrors():
-    global VALID_HASHES_BIN, AVAILABLE_PACKS, MIRROR_PACK_GROUPS, ONLINE
-    VALID_HASHES_BIN = {}
-    AVAILABLE_PACKS = {}
-    MIRROR_PACK_GROUPS = {}
-
+    """Read mirror.txt and merge package lists. Earlier mirrors win on conflicts."""
+    AVAILABLE_PACKS.clear()
     urls = []
     if os.path.exists(MIRROR_LIST_PATH):
         try:
             with open(MIRROR_LIST_PATH, "r", encoding="utf-8") as f:
                 urls = [l.strip() for l in f if l.strip() and not l.startswith("#")]
             klog("INFO", "bs.mirror", f"mirror.txt: {len(urls)} source(s) configured")
-        except Exception as e:
-            klog("FAIL", "bs.mirror", f"cannot read mirror.txt: {e}")
+        except OSError as e:
+            klog("FAIL", "bs.mirror", f"mirror.txt: cannot read: {e}")
 
     if not urls:
         urls = [OFFICIAL_MIRROR_URL]
         try:
-            os.makedirs(os.path.dirname(MIRROR_LIST_PATH), exist_ok=True)
+            os.makedirs(MIRROR_DIR, exist_ok=True)
             with open(MIRROR_LIST_PATH, "w", encoding="utf-8") as f:
                 f.write(OFFICIAL_MIRROR_URL + "\n")
-            klog("WARN", "bs.mirror", "mirror.txt empty, restored official mirror")
-        except Exception as e:
-            klog("FAIL", "bs.mirror", f"cannot write mirror.txt: {e}")
+            klog("WARN", "bs.mirror", "mirror.txt is empty, restored official mirror")
+        except OSError as e:
+            klog("FAIL", "bs.mirror", f"mirror.txt: cannot write: {e}")
 
+    reached = False
     for m_url in urls:
         try:
             fetch_url = _to_raw(m_url)
             resp = requests.get(fetch_url, timeout=6)
             resp.raise_for_status()
             mirror = json.loads(resp.text)
-
             name = mirror.get("name", "Unknown Mirror")
-            bin_json_url = mirror.get("bin")
             pack_base = mirror.get("pack-url")
-            kernel_map = mirror.get("kernel", {})
+            ver_url = mirror.get("kernel", {}).get(ver)
             klog("OK", "bs.mirror", f"connected to '{name}'")
+            reached = True
 
-            pack_list = []
-            ver_url = kernel_map.get(ver)
-            if ver_url:
-                try:
-                    r = requests.get(_to_raw(ver_url), timeout=6)
-                    r.raise_for_status()
-                    pack_list = json.loads(r.text).get("pack", [])
-                    klog("OK", "bs.mirror", f"'{name}': kernel {ver} manifest loaded ({len(pack_list)} packs)")
-                except Exception as e:
-                    klog("FAIL", "bs.mirror", f"'{name}': kernel {ver} manifest unavailable: {e}")
-            else:
-                klog("WARN", "bs.mirror", f"'{name}': kernel {ver} not supported")
-
-            MIRROR_PACK_GROUPS[name] = pack_list
+            if not ver_url:
+                klog("WARN", "bs.mirror", f"'{name}': kernel {ver} is not supported by this mirror")
+                continue
+            r = requests.get(_to_raw(ver_url), timeout=6)
+            r.raise_for_status()
+            pack_list = json.loads(r.text).get("pack", [])
+            klog("OK", "bs.mirror", f"'{name}': kernel {ver} manifest loaded ({len(pack_list)} packages)")
 
             if not pack_base:
                 pack_base = fetch_url.rsplit("/", 1)[0] + "/bin/"
             if not pack_base.endswith("/"):
                 pack_base += "/"
-
-            for item in pack_list:
-                fname = item if item.endswith(".py") else item + ".py"
-                AVAILABLE_PACKS.setdefault(fname, pack_base + fname)
-
-            if bin_json_url:
-                try:
-                    r = requests.get(_to_raw(bin_json_url), timeout=6)
-                    r.raise_for_status()
-                    count = _merge_hashes(json.loads(r.text))
-                    klog("OK", "bs.mirror", f"'{name}': {count} checksums loaded")
-                except Exception as e:
-                    klog("FAIL", "bs.mirror", f"'{name}': checksum list unavailable: {e}")
-
-        except Exception as e:
-            klog("FAIL", "bs.mirror", f"unreachable: {m_url} ({e})")
-
-    if VALID_HASHES_BIN:
-        ONLINE = True
-        save_hash_cache()          # lưu hash thuần của mirror, trước khi trộn trusted.json
-    else:
-        ONLINE = False
-        klog("WARN", "bs.mirror", "no mirror reachable, switching to OFFLINE mode")
-        load_offline_hashes()
-
-    load_trust_store()
-    if not VALID_HASHES_BIN:
-        klog("WARN", "bs.mirror", "no checksums available, all packs will be sandboxed or denied")
-
-
-# ==============================================================================
-# Sandbox
-# ==============================================================================
-def safe_import(name, *args, **kwargs):
-    if name.split(".")[0] in BLACKLIST_MODULES:
-        raise ImportError(f"import of '{name}' is blocked in sandbox")
-    return builtins.__import__(name, *args, **kwargs)
-
-
-_SAFE_NAMES = (
-    "print", "len", "range", "str", "int", "float", "bool", "dict", "list",
-    "tuple", "set", "abs", "min", "max", "sum", "sorted", "enumerate", "zip",
-    "repr", "isinstance", "Exception", "ValueError", "TypeError", "KeyError",
-    "IndexError", "__build_class__",
-)
-
-
-def _make_sandbox_env():
-    safe = {n: getattr(builtins, n) for n in _SAFE_NAMES}
-    safe["__import__"] = safe_import
-    return {"__builtins__": safe, "__name__": "klpython_sandbox", "ENV": ENV}
-
-
-# ==============================================================================
-# Loader
-# ==============================================================================
-def load_bin_commands(sync: bool = True):
-    """sync=True: tải lại mirror. sync=False: dùng index đang có trong RAM."""
-    init_logging()
-    COMMAND_SOURCE.clear()
-    klog("INFO", "bs.core", f"KLPython Bin Service starting (kernel {ver})")
-    os.makedirs(BIN_DIR, exist_ok=True)
-
-    if sync or not VALID_HASHES_BIN:
-        load_mirrors()
-    else:
-        klog("INFO", "bs.mirror", "using cached package index (no network)")
-
-    mode = "online" if ONLINE else "offline"
-    klog("INFO", "bs.core", f"scanning {BIN_DIR} [{mode}]")
-
-    loaded = sandboxed = blocked = failed = 0
-
-    for fname in sorted(os.listdir(BIN_DIR)):
-        if not fname.endswith(".py"):
-            continue
-
-        path = os.path.join(BIN_DIR, fname)
-        module_name = os.path.splitext(fname)[0]
-        author = extract_bin_author(path)
-
-        trusted = bool(VALID_HASHES_BIN) and verify_bin_file(path, author)
-        if not trusted:
-            reasons = scan_malicious(path)
-            if reasons:
-                klog("DENY", "bs.guard", f"{fname}: blocked, {', '.join(reasons)}")
-                blocked += 1
+            if not pack_base.lower().startswith(("https://", "http://")):
+                klog("WARN", "bs.mirror", f"'{name}': pack-url is not an http(s) URL, ignored")
                 continue
-            klog("WARN", "bs.guard", f"{fname}: unverified, running in sandbox")
-
-        try:
-            if trusted:
-                spec = importlib.util.spec_from_file_location(module_name, path)
-                if not (spec and spec.loader):
-                    raise ImportError("cannot create module spec")
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-
-                if hasattr(module, "register"):
-                    _call_register(module.register, fname)
-                    klog("OK", "bs.load", f"{fname}: loaded (verified, author={author})")
-                    loaded += 1
-                else:
-                    klog("WARN", "bs.load", f"{fname}: no register() entry point, skipped")
-            else:
-                with open(path, "r", encoding="utf-8") as f:
-                    code_text = f.read()
-                env = _make_sandbox_env()
-                exec(compile(code_text, path, "exec"), env)
-
-                if "register" in env:
-                    _call_register(env["register"], fname)
-                    klog("SAND", "bs.load", f"{fname}: loaded (sandboxed)")
-                    loaded += 1
-                    sandboxed += 1
-                else:
-                    klog("WARN", "bs.load", f"{fname}: no register() entry point, skipped")
-
+            entries = {}
+            for item in pack_list:
+                fname = item if str(item).endswith(".py") else f"{item}.py"
+                entries[fname] = pack_base + fname
+            for fname, url in _clean_pack_map(entries, name).items():
+                AVAILABLE_PACKS.setdefault(fname, url)
         except Exception as e:
-            klog("FAIL", "bs.load", f"{fname}: {type(e).__name__}: {e}")
-            failed += 1
+            klog("FAIL", "bs.mirror", f"{m_url}: unreachable ({e})")
 
-    klog("INFO", "bs.core",
-         f"summary: loaded={loaded} sandboxed={sandboxed} denied={blocked} failed={failed}")
-    klog("OK", "bs.core", f"bin service ready ({mode})")
-    klog("INFO", "bs.log", f"log written to {LAST_LOG_PATH}")
-    if _archive_path:
-        klog("INFO", "bs.log", f"archive: {_archive_path}")
-
-
-def reload_bin(sync: bool = False):
-    commands.clear()
-    load_bin_commands(sync=sync)
+    if AVAILABLE_PACKS:
+        try:
+            _save_json(PACKLIST_PATH, AVAILABLE_PACKS)
+        except OSError:
+            pass
+    elif not reached:
+        count = load_cached_packlist()
+        if count:
+            klog("WARN", "bs.mirror", f"no mirror reachable, using cached package list ({count} entries)")
+        else:
+            klog("WARN", "bs.mirror", "no mirror reachable and no cached package list")
 
 
 # ==============================================================================
-# Package manager: lệnh `bin`
+# Package manager: the `bin` builtin
 # ==============================================================================
-def _pack_name(name: str) -> str:
-    name = os.path.basename(name)  # chặn path traversal
-    return name if name.endswith(".py") else name + ".py"
+def _resolve_installed(name):
+    name = os.path.basename(name)
+    files = [f for f in PACKS]
+    for cand in (name, name + ".py"):
+        if cand in PACKS:
+            return cand
+    matches = [f for f in files if _stem(f) == name]
+    return sorted(matches)[-1] if matches else None
+
+
+def _resolve_available(name):
+    name = os.path.basename(name)
+    for cand in (name, name + ".py"):
+        if cand in AVAILABLE_PACKS:
+            return cand
+    matches = [f for f in AVAILABLE_PACKS if _stem(f) == name]
+    return sorted(matches)[-1] if matches else None
+
+
+def _describe_perms(perms):
+    for p in perms:
+        print(f"    {p:<9}{KNOWN_PERMS[p]}")
+
+
+def _grant(fname, perms):
+    store = load_permissions()
+    store[fname] = sorted(set(perms))
+    save_permissions(store)
+
+
+def bin_install(rest):
+    fname = _resolve_available(rest[0])
+    if not fname:
+        klog("FAIL", "bs.pm", f"{rest[0]}: not found in package index (try 'bin list' or 'bin update')")
+        return
+    if not valid_pack_name(fname):  # second check, right before the name is used in a path
+        klog("DENY", "bs.pm", f"{fname!r}: unsafe package name, installation refused")
+        return
+    os.makedirs(BIN_DIR, exist_ok=True)
+    os.makedirs(TMP_DIR, exist_ok=True)
+    target = os.path.join(BIN_DIR, fname)
+    tmp = os.path.join(TMP_DIR, fname + ".download")
+    for path, base in ((target, BIN_DIR), (tmp, TMP_DIR)):
+        if os.path.dirname(os.path.realpath(path)) != os.path.realpath(base):
+            klog("DENY", "bs.pm", f"{fname}: resolves outside {base}, installation refused")
+            return
+    klog("INFO", "bs.pm", f"{'upgrading' if os.path.exists(target) else 'installing'} {fname}")
+    try:
+        resp = requests.get(AVAILABLE_PACKS[fname], timeout=10)
+        resp.raise_for_status()
+        with open(tmp, "wb") as f:
+            f.write(resp.content)
+
+        meta, err = read_pack_meta(tmp)
+        if err:
+            klog("FAIL", "bs.pm", f"{fname}: download is not a valid Python package ({err}), aborted")
+            return
+
+        notes = static_notes(tmp)
+        if notes:
+            klog("INFO", "bs.pm", f"{fname}: static scan: {', '.join(notes)}")
+
+        grant = []
+        if meta["permissions"]:
+            print(f"bs.pm: {fname} requests these permissions:")
+            _describe_perms(meta["permissions"])
+            if _confirm("bs.pm: grant them?"):
+                grant = meta["permissions"]
+            else:
+                klog("WARN", "bs.pm", f"{fname}: installing without them, those features will be blocked")
+
+        for other in list(PACKS):  # remove other versions of the same package
+            if other != fname and _stem(other) == _stem(fname):
+                try:
+                    os.remove(os.path.join(BIN_DIR, other))
+                    klog("INFO", "bs.pm", f"{other}: removed (replaced by {fname})")
+                except OSError:
+                    pass
+        os.replace(tmp, target)
+        _grant(fname, grant)
+        klog("OK", "bs.pm", f"{fname}: installed")
+        reload_bin(sync=False)
+    except Exception as e:
+        klog("FAIL", "bs.pm", f"{fname}: installation failed: {e}")
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+def bin_allow(rest):
+    yes = "-y" in rest
+    names = [r for r in rest if not r.startswith("-")]
+    if "-a" in rest or "--all" in rest:
+        targets = [f for f in sorted(PACKS) if PACKS[f]["meta"]["permissions"]]
+    elif names:
+        fname = _resolve_installed(names[0])
+        if not fname:
+            klog("FAIL", "bs.pm", f"{names[0]}: package is not installed")
+            return
+        targets = [fname]
+    else:
+        print("usage: bin allow <pkg> [-y]   |   bin allow -a [-y]")
+        return
+
+    targets = [f for f in targets if PACKS[f]["meta"]["permissions"]]
+    if not targets:
+        print("bs.pm: nothing to grant, no package requests permissions")
+        return
+    for f in targets:
+        print(f"bs.pm: {f} requests:")
+        _describe_perms(PACKS[f]["meta"]["permissions"])
+    if not yes and not _confirm("bs.pm: grant all of the above?"):
+        print("bs.pm: cancelled")
+        return
+    for f in targets:
+        _grant(f, PACKS[f]["meta"]["permissions"])
+        klog("OK", "bs.pm", f"{f}: granted {', '.join(PACKS[f]['meta']['permissions'])}")
 
 
 def bin_command(args):
@@ -678,18 +1568,19 @@ def bin_command(args):
     rest = args[1:]
 
     if sub == "reload":
-        reload_bin(sync=False)
+        klog("INFO", "bs.pm", "reloading packages from local storage (retrying failed ones)")
+        reload_bin(sync=False, retry_failed=True)
 
     elif sub in ("update", "refresh"):
-        klog("INFO", "bs.pm", "synchronizing package index...")
+        klog("INFO", "bs.pm", "synchronizing package index from mirrors")
         reload_bin(sync=True)
-        klog("OK", "bs.pm", f"index updated ({len(AVAILABLE_PACKS)} packages available)")
+        klog("OK", "bs.pm", f"package index updated ({len(AVAILABLE_PACKS)} packages available)")
 
     elif sub in ("list", "search"):
         if not AVAILABLE_PACKS:
             klog("WARN", "bs.pm", "package index is empty, run 'bin update'")
             return
-        installed = {f for f in os.listdir(BIN_DIR) if f.endswith(".py")} if os.path.isdir(BIN_DIR) else set()
+        installed = set(PACKS)
         keyword = rest[0].lower() if rest else ""
         print(f"{'PACKAGE':<28}STATUS")
         for pkg in sorted(AVAILABLE_PACKS):
@@ -697,183 +1588,187 @@ def bin_command(args):
                 continue
             print(f"{pkg:<28}{'installed' if pkg in installed else 'available'}")
 
-    elif sub in ("installed", "listbin"):
-        if not os.path.isdir(BIN_DIR):
-            klog("WARN", "bs.pm", f"{BIN_DIR} does not exist")
-            return
-        files = sorted(f for f in os.listdir(BIN_DIR) if f.endswith(".py"))
-        if not files:
+    elif sub in ("installed", "listbin", "perms"):
+        if not PACKS:
             klog("INFO", "bs.pm", "no packages installed")
             return
-        print(f"{'PACKAGE':<28}{'AUTHOR':<20}STATE")
-        for f in files:
-            p = os.path.join(BIN_DIR, f)
-            author = extract_bin_author(p)
-            expected = VALID_HASHES_BIN.get(author, {}).get(f)
-            state = "verified" if expected and expected == get_normalized_sha256(p) else "unverified"
-            print(f"{f:<28}{author:<20}{state}")
+        granted_all = load_permissions()
+        print(f"{'PACKAGE':<28}{'AUTHOR':<16}{'REQUESTS':<22}GRANTED")
+        for f in sorted(PACKS):
+            asked = PACKS[f]["meta"]["permissions"]
+            got = [p for p in asked if p in granted_all.get(f, [])]
+            print(f"{f:<28}{PACKS[f]['meta']['author']:<16}{','.join(asked) or '-':<22}{','.join(got) or '-'}")
 
     elif sub == "info" and rest:
-        fname = _pack_name(rest[0])
-        path = os.path.join(BIN_DIR, fname)
-        if not os.path.isfile(path):
-            klog("FAIL", "bs.pm", f"{fname}: not installed")
+        fname = _resolve_installed(rest[0])
+        if not fname:
+            klog("FAIL", "bs.pm", f"{rest[0]}: package is not installed")
             return
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                text = f.read()
-            author = extract_bin_author(path)
-            desc = re.search(r'^\s*(?:description|plugin_description)\s*=\s*["\'](.*?)["\']\s*$', text, re.M)
-            vers = re.search(r'^\s*(?:version|plugin_version)\s*=\s*["\'](.*?)["\']\s*$', text, re.M)
-            h = get_normalized_sha256(path)
-            expected = VALID_HASHES_BIN.get(author, {}).get(fname)
-            if expected is None:
-                state = "unverified (not in checksum list)"
-            elif expected == h:
-                state = "verified (checksum match)"
-            else:
-                state = "MISMATCH (will be sandboxed or denied)"
-            scan = scan_malicious(path)
-            print(f"Package    : {fname}")
-            print(f"Author     : {author}")
-            print(f"Version    : {vers.group(1) if vers else 'n/a'}")
-            print(f"Description: {desc.group(1) if desc else 'n/a'}")
-            print(f"State      : {state}")
-            print(f"Scanner    : {'clean' if not scan else 'flagged: ' + ', '.join(scan)}")
-            print(f"SHA-256    : {h}")
-        except Exception as e:
-            klog("FAIL", "bs.pm", f"{fname}: cannot read metadata: {e}")
+        pack = PACKS[fname]
+        meta = pack["meta"]
+        granted = load_permissions().get(fname, [])
+        print(f"Package    : {fname}")
+        print(f"Author     : {meta['author']}")
+        print(f"Version    : {meta['version']}")
+        print(f"Description: {meta['description']}")
+        print(f"Commands   : {', '.join(pack['commands']) or 'n/a'}")
+        print(f"Requests   : {', '.join(meta['permissions']) or 'none'}")
+        print(f"Granted    : {', '.join(p for p in meta['permissions'] if p in granted) or 'none'}")
+        print(f"Static scan: {', '.join(static_notes(pack['path'])) or 'nothing notable'}")
+        if pack["error"]:
+            print(f"Error      : {pack['error']}")
 
     elif sub in ("install", "add") and rest:
-        fname = _pack_name(rest[0])
-        if fname not in AVAILABLE_PACKS:
-            klog("FAIL", "bs.pm", f"{fname}: not found in package index (try 'bin list')")
-            return
-        target = os.path.join(BIN_DIR, fname)
-        tmp = target + ".tmp"
-        klog("INFO", "bs.pm", f"{'upgrading' if os.path.exists(target) else 'installing'} {fname}...")
-        try:
-            os.makedirs(BIN_DIR, exist_ok=True)
-            resp = requests.get(AVAILABLE_PACKS[fname], timeout=10)
-            resp.raise_for_status()
-            with open(tmp, "wb") as f:
-                f.write(resp.content)
-
-            author = extract_bin_author(tmp)
-            expected = VALID_HASHES_BIN.get(author, {}).get(fname)
-            got = get_normalized_sha256(tmp)
-
-            if expected is None:
-                klog("WARN", "bs.pm", f"{fname}: no checksum in index, package will be unverified")
-            elif expected != got:
-                klog("DENY", "bs.pm", f"{fname}: checksum mismatch, install aborted")
-                os.remove(tmp)
-                return
-
-            os.replace(tmp, target)
-            klog("OK", "bs.pm", f"{fname}: installed ({got[:12]}...)")
-            reload_bin(sync=False)
-        except Exception as e:
-            klog("FAIL", "bs.pm", f"{fname}: install failed: {e}")
-            try:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
-            except OSError:
-                pass
+        bin_install(rest)
 
     elif sub in ("uninstall", "remove", "del") and rest:
-        fname = _pack_name(rest[0])
-        target = os.path.join(BIN_DIR, fname)
-        if not os.path.isfile(target):
-            klog("FAIL", "bs.pm", f"{fname}: not installed")
+        fname = _resolve_installed(rest[0])
+        if not fname:
+            klog("FAIL", "bs.pm", f"{rest[0]}: package is not installed")
             return
         try:
-            os.remove(target)
+            os.remove(PACKS[fname]["path"])
+            store = load_permissions()
+            if store.pop(fname, None) is not None:
+                save_permissions(store)
             klog("OK", "bs.pm", f"{fname}: removed")
             reload_bin(sync=False)
-        except Exception as e:
+        except OSError as e:
             klog("FAIL", "bs.pm", f"{fname}: cannot remove: {e}")
 
-    elif sub == "trust" and rest:
-        force = "--force" in rest
-        names = [r for r in rest if not r.startswith("--")]
-        if names and trust_file(_pack_name(names[0]), force=force):
-            reload_bin(sync=False)
+    elif sub == "allow":
+        bin_allow(rest)
+
+    elif sub in ("deny", "revoke") and rest:
+        fname = _resolve_installed(rest[0])
+        if not fname:
+            klog("FAIL", "bs.pm", f"{rest[0]}: package is not installed")
+            return
+        store = load_permissions()
+        store.pop(fname, None)
+        save_permissions(store)
+        klog("OK", "bs.pm", f"{fname}: all granted permissions revoked")
+
+    elif sub == "jail":
+        conf = load_jail_conf()
+        action = rest[0] if rest else ""
+        if action in ("add", "rm") and len(rest) > 1:
+            path = os.path.abspath(" ".join(rest[1:]))
+            if action == "add" and path not in conf["writable"]:
+                conf["writable"].append(path)
+            elif action == "rm" and path in conf["writable"]:
+                conf["writable"].remove(path)
+            _save_json(JAIL_CONF_PATH, conf)
+            klog("OK", "bs.jail", f"writable directories updated ({action}: {path})")
+        else:
+            print(f"root's home   : {ROOT_HOME}")
+            print(f"Temp directory: {TMP_DIR} (writable)")
+            print(f"Extra writable: {', '.join(conf['writable']) or 'none'}")
+            print(f"Limits        : time {conf['timeout_seconds'] or 'off'}s, memory {conf['memory_mb'] or 'off'} MB, "
+                  f"output {conf['output_mb'] or 'off'} MB")
+            print(f"Read outside  : {'allowed' if conf['read_anywhere'] else 'denied'}")
+            print("Edit etc/jail.json to change 'read_anywhere', 'read_extra' and the limits (0 = off).")
+            print("usage: bin jail [add <dir> | rm <dir>]")
 
     elif sub == "log":
         try:
             with open(LAST_LOG_PATH, "r", encoding="utf-8") as f:
                 print(f.read())
-        except Exception as e:
+        except OSError as e:
             klog("FAIL", "bs.pm", f"cannot read {LAST_LOG_PATH}: {e}")
 
     else:
         print("""Usage: bin <command> [package]
 
-  list [keyword]          list packages in the mirror index
-  installed               list locally installed packages
-  info <pkg>              show metadata, checksum state and scanner result
-  install <pkg>           install or upgrade a package (checksum verified)
-  uninstall <pkg>         remove a package
-  trust <pkg> [--force]   add a local package to trusted.json
-  update                  synchronize package index from mirrors
-  reload                  reload packages from usr/bin (no network)
-  log                     show the last boot log""")
+  list [keyword]        list packages in the mirror index
+  installed | perms     list installed packages with requested/granted permissions
+  info <pkg>            show metadata, commands, permissions and a static scan
+  install <pkg>         download and install a package (asks about permissions)
+  uninstall <pkg>       remove a package
+  allow <pkg> [-y]      grant the permissions a package requests (-a: all packages)
+  deny <pkg>            revoke all permissions of a package
+  jail [add|rm <dir>]   show the jail policy, or manage extra writable directories
+  update                synchronize the package index from mirrors
+  reload                rescan usr/bin (no network)
+  log                   show the last boot log""")
 
+
+BUILTINS["bin"] = bin_command
+
+# ==============================================================================
+# Other
+# ==============================================================================
 
 # ==============================================================================
 # Shell
 # ==============================================================================
-print(r"""
- _________________________________________________________________________
-|________________________________Welcome__________________________________|
-|                       Welcome klpython terminal                         |
-|                     ┌──────────────────────────┐                        |
-|                     │      __                  │                        |
-|                     │     |  \                 │                        |
-|                     │      \$$\                │                        |
-|                     │       \$$\               │                        |
-|                     │        >$$\              │                        |
-|                     │       /  $$              │                        |
-|                     │      /  $$               │                        |
-|                     │     |  $$     _________  │                        |
-|                     │      \$$     |         \ │                        |
-|                     │              \$$$$$$$$$$ │                        |
-|                     └──────────────────────────┘                        |
-|          create at 8/1/2026 Shell by longtrinh2666 on github.           |
-|_________________________________________________________________________|
-""")
+def main():
+    global run
+    if os.path.isdir(ROOT_HOME) or os.makedirs(ROOT_HOME, exist_ok=True) is None:
+        os.chdir(ROOT_HOME)
+    load_bin_commands(sync=False)  # offline-first: the mirror is only contacted by 'bin update'
+    time.sleep(1)
+    #env.clear()
+    print(rf"""
+Welcome to klpython {ver} by longtrinh2666 on github.
+                     ┌──────────────────────────┐
+                     │      __                  │
+                     │     |  \                 │
+                     │      \$$\                │
+                     │       \$$\               │
+                     │        >$$\              │
+                     │       /  $$              │
+                     │      /  $$               │ 
+                     │     |  $$     _________  │
+                     │      \$$     |         \ │
+                     │              \$$$$$$$$$$ │
+                     └──────────────────────────┘
+""") 
 
-load_bin_commands(sync=True)
+    while run:
+        cwd = os.getcwd()
+        os.environ["PWD"] = cwd
+        PWD = cwd
+        norm_cwd = os.path.normcase(os.path.realpath(cwd))
+        norm_root = os.path.normcase(os.path.realpath(ROOT_DIR))
 
-while run:
-    os.environ["PWD"] = os.getcwd()
-    PWD = os.environ["PWD"]
-    try:
-        user_input = input(f"{username}@{platform.node()}: {PWD}# ").strip()
-    except (EOFError, KeyboardInterrupt):
-        break
-    if not user_input:
-        continue
+        try:
+            if norm_cwd == norm_root:
+                disp_pwd = "/"
+            elif os.path.commonpath((norm_cwd, norm_root)) == norm_root:
+                rel = os.path.relpath(cwd, ROOT_DIR).replace("\\", "/")
+                disp_pwd = f"/{rel}"
+            else:
+                disp_pwd = cwd
+        except ValueError:
+            disp_pwd = cwd
 
-    try:
-        parts = shlex.split(user_input)
-    except ValueError as e:
-        print("E: Invalid syntax:", e)
-        continue
-    if not parts:
-        continue
+        try:
+            user_input = input(f"{username}@{platform.node()}: {PWD}$ ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not user_input:
+            continue
+        
+        try:
+            parts = split_line(user_input)
+        except ValueError as e:
+            print(f"shell: syntax error: {e}")
+            continue
+        if not parts:
+            continue
 
-    cmd = parts[0].lower()
-    args = parts[1:]
-    flog("INFO", "shell", f"{username}: {PWD}# {user_input}")
+        cmd, args = parts[0].lower(), parts[1:]
+        flog("INFO", "shell", f"{username}: {PWD}# {user_input}")  # silent: log file only
+        if cmd.startswith("#"):
+            continue
+        try:
+            dispatch(cmd, args)
+        except KeyboardInterrupt:
+            print()
+        except Exception as e:
+            klog("FAIL", f"cmd.{cmd}", f"{type(e).__name__}: {e}")
 
-    if cmd.startswith("#"):
-        continue
-    elif cmd == "bin":
-        bin_command(args)
-    elif cmd in commands:
-        run_command(cmd, args)
-    else:
-        print(f"{cmd}: command not found")
-        flog("WARN", "shell", f"{cmd}: command not found")
+
+if __name__ == "__main__":
+    main()
