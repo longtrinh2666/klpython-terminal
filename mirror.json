@@ -1,6 +1,5 @@
 {
     "name": "KLpython-official-mirror",
-    "bin": "https://raw.githubusercontent.com/longtrinh2666/klpython-terminal/refs/heads/mirror/bin.json",
     "pack-url": "https://raw.githubusercontent.com/longtrinh2666/klpython-terminal/refs/heads/mirror/bin/",
     "kernel": {
         "1.3.0": "https://raw.githubusercontent.com/longtrinh2666/klpython-terminal/refs/heads/mirror/mirror/1.3.0.json"
