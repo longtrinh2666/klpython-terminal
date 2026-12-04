@@ -646,8 +646,16 @@ def load_users():
     users = data.get("users") if isinstance(data, dict) else None
     if not isinstance(users, dict):
         users = {}
+
     if "root" not in users:
-        users["root"] = {"uid": 0, "home": "root", "hash": None, "sudo": True}
+        users["root"] = {
+            "uid": 0,
+            "home": "root",
+            "hash": None,
+            "sudo": True,
+            "locked": True
+        }
+
     return users
 
 
@@ -843,7 +851,7 @@ def first_boot_setup():
         sys.exit(1)
     create_user(name, pw, sudo=True)
     klog("OK", "auth", f"account '{name}' created")
-    print("root has no password. Run 'sudo passwd' to set one.\n")
+    print("root is locked until a password is set. Run 'sudo passwd' to unlock it.\n")
     start_session(name)
     return True
 
@@ -857,7 +865,7 @@ def login():
             sys.exit(0)
         users = load_users()
         if name in users:
-            if users[name].get("hash") is None or check_password(name, "Password: "):
+            if check_password(name, "Password: "):
                 flog("INFO", "auth", f"login: {name}")
                 start_session(name)
                 return
@@ -1468,17 +1476,24 @@ def b_passwd(args):
         print("passwd: you may only change your own password")
         flog("DENY", "auth", f"{SESSION['user']}: passwd {target} refused")
         return
-
     if delete:
         if not caller_root:
-            print("passwd: only root can remove a password")
+            print("passwd: only root can lock an account")
             return
-        users[target]["hash"] = None
-        save_users(users)
-        print(f"passwd: password of '{target}' removed (login without a password is possible)")
-        flog("INFO", "auth", f"password of '{target}' removed by {SESSION['user']}")
-        return
 
+        if target == "root":
+            print("passwd: root password cannot be removed")
+            return
+
+        users[target]["hash"] = None
+        users[target]["locked"] = True
+        save_users(users)
+
+        SUDO_CACHE.pop(target, None)
+
+        print(f"passwd: account '{target}' locked")
+        flog("INFO", "auth", f"account '{target}' locked by {SESSION['user']}")
+        return
     if not caller_root and users[target].get("hash") is not None:
         if not check_password(target, "Current password: "):
             print("passwd: authentication failure")
@@ -1488,6 +1503,7 @@ def b_passwd(args):
         print("passwd: password unchanged")
         return
     users[target]["hash"] = hash_password(pw)
+    users[target]["locked"] = False
     save_users(users)
     SUDO_CACHE.pop(target, None)
     print("passwd: password updated successfully")

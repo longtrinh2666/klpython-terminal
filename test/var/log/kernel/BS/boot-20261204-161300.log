@@ -1,0 +1,44 @@
+# KLPython BS log | 2026-12-04T16:13:00
+# kernel=1.3.0 | host=codespaces-e0a196 | os=Linux 6.8.0-1070-azure | python=3.14.2
+[    0.002790] [INFO] [bs.core] KLPython Bin Service starting (kernel 1.3.0, jail edition)
+[    0.003344] [INFO] [bs.jail] root's home: /workspaces/klpython-terminal/test/root
+[    0.003436] [INFO] [bs.mirror] offline: 0 packages in the cached list (run 'bin update' to refresh)
+[    0.034995] [OK  ] [bs.load] cat-1.0.0.py: cat (jailed, author=longtrinh2666)
+[    0.035067] [OK  ] [bs.load] clear-1.0.0.py: clear, cls (jailed, author=longtrinh2666)
+[    0.035105] [OK  ] [bs.load] cp-1.0.0.py: copy, cp (jailed, author=longtrinh2666)
+[    0.035142] [OK  ] [bs.load] curl.py: curl (jailed, author=longtrinh2666)
+[    0.035174] [OK  ] [bs.load] date-1.0.0.py: date, time (jailed, author=longtrinh2666)
+[    0.035209] [OK  ] [bs.load] echo-1.0.0.py: echo (jailed, author=longtrinh2666)
+[    0.035247] [OK  ] [bs.load] edit-1.0.0.py: edit (jailed, author=longtrinh2666)
+[    0.035283] [OK  ] [bs.load] example.py: hello (jailed, author=guest)
+[    0.035316] [OK  ] [bs.load] find-1.0.0.py: find (jailed, author=longtrinh2666)
+[    0.035355] [OK  ] [bs.load] grep-1.0.0.py: grep (jailed, author=longtrinh2666)
+[    0.035394] [OK  ] [bs.load] help-1.0.0.py: help (jailed, author=longtrinh2666)
+[    0.035436] [OK  ] [bs.load] ls-1.0.0.py: dir, ls (jailed, author=longtrinh2666)
+[    0.035474] [OK  ] [bs.load] lscpu.py: lscpu (jailed, author=longtrinh2666)
+[    0.035508] [OK  ] [bs.load] mkdir-1.0.0.py: mkdir (jailed, author=longtrinh2666)
+[    0.035541] [OK  ] [bs.load] mkfile-1.0.0.py: mkfile (jailed, author=longtrinh2666)
+[    0.035577] [OK  ] [bs.load] mv-1.0.0.py: mv, rename (jailed, author=longtrinh2666)
+[    0.035613] [OK  ] [bs.load] nwm-1.0.0.py: nwm (jailed, author=longtrinh2666)
+[    0.035648] [OK  ] [bs.load] python-1.0.0.py: python (jailed, author=longtrinh2666)
+[    0.035677] [OK  ] [bs.load] rm-1.0.0.py: rm (jailed, author=longtrinh2666)
+[    0.035703] [OK  ] [bs.load] sleep-1.0.0.py: sleep (jailed, author=longtrinh2666)
+[    0.035730] [OK  ] [bs.load] tar-1.0.0.py: tar (jailed, author=longtrinh2666)
+[    0.035756] [OK  ] [bs.load] testenv-1.0.0.py: testenv (jailed, author=longtrinh2666)
+[    0.035782] [OK  ] [bs.load] type-1.0.0.py: type (jailed, author=longtrinh2666)
+[    0.035837] [OK  ] [bs.load] untar-1.0.0.py: untar (jailed, author=longtrinh2666)
+[    0.035876] [OK  ] [bs.load] unzip-1.0.0.py: unzip (jailed, author=longtrinh2666)
+[    0.035905] [OK  ] [bs.load] ver-1.0.0.py: ver, version (jailed, author=longtrinh2666)
+[    0.035935] [OK  ] [bs.load] wget.py: wget (jailed, author=longtrinh2666)
+[    0.035965] [OK  ] [bs.load] zip-1.0.0.py: zip (jailed, author=longtrinh2666)
+[    0.035996] [INFO] [bs.core] summary: packages=28 commands=34 builtins=19 needing-grant=0 failed=0
+[    0.036023] [OK  ] [bs.core] bin service ready
+[    0.036047] [INFO] [bs.log] log file: /workspaces/klpython-terminal/test/var/log/kernel/BS/last-logs.txt
+[    0.036073] [INFO] [bs.log] archive: /workspaces/klpython-terminal/test/var/log/kernel/BS/boot-20261204-161300.log
+[   11.866219] [INFO] [auth] login: tester
+[   14.422061] [INFO] [shell] tester: /workspaces/klpython-terminal/test/home/tester$ su
+[   17.031457] [WARN] [auth] failed password attempt for 'root' (locked account)
+[   22.128736] [WARN] [auth] failed password attempt for 'root' (locked account)
+[   26.694998] [WARN] [auth] failed password attempt for 'root' (locked account)
+[   27.695267] [DENY] [auth] tester: su root failed
+[ 1177.433270] [INFO] [shell] tester: /workspaces/klpython-terminal/test/home/tester$ exit

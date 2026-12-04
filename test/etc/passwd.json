@@ -4,8 +4,9 @@
     "root": {
       "uid": 0,
       "home": "root",
-      "hash": null,
-      "sudo": true
+      "hash": "pbkdf2_sha256$200000$988c6b8b36d0dbee88ffb97f5508a0a0$1a46aa645010db7c85156e0044aa8a63de8657eb7a6b18ec404c02d5f7b1400e",
+      "sudo": true,
+      "locked": false
     },
     "tester": {
       "uid": 1000,
