@@ -54,3 +54,5 @@
 [  119.657040] [INFO] [shell] tester: /workspaces/klpython-terminal/test/home/tester$ su root
 [  121.645151] [INFO] [auth] tester -> su root
 [  126.270531] [INFO] [shell] root: /workspaces/klpython-terminal/test/root# passwd -d root
+[  741.097551] [INFO] [shell] root: /workspaces/klpython-terminal/test/root# exit
+[  741.098160] [INFO] [auth] root left, back to tester
