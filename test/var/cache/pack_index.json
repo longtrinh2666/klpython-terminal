@@ -1,0 +1,288 @@
+{
+  "cat-1.0.0.py": {
+    "stamp": [
+      1796400362662373486,
+      969
+    ],
+    "commands": [
+      "cat"
+    ],
+    "error": null
+  },
+  "clear-1.0.0.py": {
+    "stamp": [
+      1796400362662373486,
+      303
+    ],
+    "commands": [
+      "clear",
+      "cls"
+    ],
+    "error": null
+  },
+  "cp-1.0.0.py": {
+    "stamp": [
+      1796400362662373486,
+      1318
+    ],
+    "commands": [
+      "copy",
+      "cp"
+    ],
+    "error": null
+  },
+  "curl.py": {
+    "stamp": [
+      1796400362662373486,
+      1659
+    ],
+    "commands": [
+      "curl"
+    ],
+    "error": null
+  },
+  "date-1.0.0.py": {
+    "stamp": [
+      1796400362663373486,
+      361
+    ],
+    "commands": [
+      "date",
+      "time"
+    ],
+    "error": null
+  },
+  "echo-1.0.0.py": {
+    "stamp": [
+      1796400362663373486,
+      1362
+    ],
+    "commands": [
+      "echo"
+    ],
+    "error": null
+  },
+  "edit-1.0.0.py": {
+    "stamp": [
+      1796400362663373486,
+      3596
+    ],
+    "commands": [
+      "edit"
+    ],
+    "error": null
+  },
+  "example.py": {
+    "stamp": [
+      1796400362663373486,
+      405
+    ],
+    "commands": [
+      "hello"
+    ],
+    "error": null
+  },
+  "find-1.0.0.py": {
+    "stamp": [
+      1796400362663373486,
+      1195
+    ],
+    "commands": [
+      "find"
+    ],
+    "error": null
+  },
+  "grep-1.0.0.py": {
+    "stamp": [
+      1796400362663373486,
+      1554
+    ],
+    "commands": [
+      "grep"
+    ],
+    "error": null
+  },
+  "help-1.0.0.py": {
+    "stamp": [
+      1796400362663373486,
+      4901
+    ],
+    "commands": [
+      "help"
+    ],
+    "error": null
+  },
+  "ls-1.0.0.py": {
+    "stamp": [
+      1796400362663373486,
+      1746
+    ],
+    "commands": [
+      "dir",
+      "ls"
+    ],
+    "error": null
+  },
+  "lscpu.py": {
+    "stamp": [
+      1796400362663373486,
+      9912
+    ],
+    "commands": [
+      "lscpu"
+    ],
+    "error": null
+  },
+  "mkdir-1.0.0.py": {
+    "stamp": [
+      1796400362663373486,
+      1118
+    ],
+    "commands": [
+      "mkdir"
+    ],
+    "error": null
+  },
+  "mkfile-1.0.0.py": {
+    "stamp": [
+      1796400362663373486,
+      828
+    ],
+    "commands": [
+      "mkfile"
+    ],
+    "error": null
+  },
+  "mv-1.0.0.py": {
+    "stamp": [
+      1796400362663373486,
+      1231
+    ],
+    "commands": [
+      "mv",
+      "rename"
+    ],
+    "error": null
+  },
+  "nwm-1.0.0.py": {
+    "stamp": [
+      1796400362663373486,
+      9070
+    ],
+    "commands": [
+      "nwm"
+    ],
+    "error": null
+  },
+  "python-1.0.0.py": {
+    "stamp": [
+      1796400362664373486,
+      579
+    ],
+    "commands": [
+      "python"
+    ],
+    "error": null
+  },
+  "rm-1.0.0.py": {
+    "stamp": [
+      1796400362664373486,
+      2330
+    ],
+    "commands": [
+      "rm"
+    ],
+    "error": null
+  },
+  "sleep-1.0.0.py": {
+    "stamp": [
+      1796400362664373486,
+      1027
+    ],
+    "commands": [
+      "sleep"
+    ],
+    "error": null
+  },
+  "tar-1.0.0.py": {
+    "stamp": [
+      1796400362664373486,
+      2219
+    ],
+    "commands": [
+      "tar"
+    ],
+    "error": null
+  },
+  "testenv-1.0.0.py": {
+    "stamp": [
+      1796400362664373486,
+      384
+    ],
+    "commands": [
+      "testenv"
+    ],
+    "error": null
+  },
+  "type-1.0.0.py": {
+    "stamp": [
+      1796400362664373486,
+      937
+    ],
+    "commands": [
+      "type"
+    ],
+    "error": null
+  },
+  "untar-1.0.0.py": {
+    "stamp": [
+      1796400362664373486,
+      1426
+    ],
+    "commands": [
+      "untar"
+    ],
+    "error": null
+  },
+  "unzip-1.0.0.py": {
+    "stamp": [
+      1796400362664373486,
+      953
+    ],
+    "commands": [
+      "unzip"
+    ],
+    "error": null
+  },
+  "ver-1.0.0.py": {
+    "stamp": [
+      1796400362664373486,
+      356
+    ],
+    "commands": [
+      "ver",
+      "version"
+    ],
+    "error": null
+  },
+  "wget.py": {
+    "stamp": [
+      1796400362664373486,
+      1614
+    ],
+    "commands": [
+      "wget"
+    ],
+    "error": null
+  },
+  "zip-1.0.0.py": {
+    "stamp": [
+      1796400362664373486,
+      2600
+    ],
+    "commands": [
+      "zip"
+    ],
+    "error": null
+  }
+}

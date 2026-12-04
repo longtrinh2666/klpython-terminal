@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "users": {
+    "root": {
+      "uid": 0,
+      "home": "root",
+      "hash": null,
+      "sudo": true
+    },
+    "tester": {
+      "uid": 1000,
+      "home": "home/tester",
+      "hash": "pbkdf2_sha256$200000$834acadd1beb7ae73085374e1bf4fcf3$68c56e4474eeb8d77cfa6f419b41065048502f56a639c45bccb0d1de517ec1e9",
+      "sudo": true
+    }
+  }
+}

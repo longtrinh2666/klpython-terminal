@@ -1,0 +1,118 @@
+{
+  "cat-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "clear-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "cp-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "curl.py": [
+    "exec",
+    "native"
+  ],
+  "date-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "echo-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "edit-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "example.py": [
+    "exec",
+    "native"
+  ],
+  "find-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "grep-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "help-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "ls-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "lscpu.py": [
+    "exec",
+    "native"
+  ],
+  "mkdir-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "mkfile-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "mv-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "nwm-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "python-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "rm-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "sandbox_redteam.py": [
+    "exec",
+    "native"
+  ],
+  "sleep-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "tar-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "testenv-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "type-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "untar-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "unzip-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "ver-1.0.0.py": [
+    "exec",
+    "native"
+  ],
+  "wget.py": [
+    "exec",
+    "native"
+  ],
+  "zip-1.0.0.py": [
+    "exec",
+    "native"
+  ]
+}
