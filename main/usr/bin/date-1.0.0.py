@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Print the current date and time"
+permissions = ["native", "exec"]
+
 
 import datetime
 

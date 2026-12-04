@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Show CPU information without calling external tools (Linux and Windows)"
+permissions = ["native", "exec"]
+
 
 import os
 import platform

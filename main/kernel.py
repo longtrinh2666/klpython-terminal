@@ -4,6 +4,10 @@
 import ast
 import atexit
 import codecs
+import getpass
+import hashlib
+import hmac
+import shutil
 import importlib
 import importlib.util
 import json
@@ -82,6 +86,7 @@ def _jail_install(policy):
     read_any = bool(policy.get("read_any", False))
     read_roots = tuple(normcase(realpath(p)) for p in policy.get("read", []))
     deny_read = tuple(normcase(realpath(p)) for p in policy.get("deny_read", []))
+    deny_write = tuple(normcase(realpath(p)) for p in policy.get("deny_write", []))
     null_paths = frozenset(normcase(p) for p in
                            ("nul", "/dev/null", "/dev/tty", "/dev/stdout", "/dev/stderr", _os.devnull))
     write_flags = (getattr(_os, "O_WRONLY", 1) | getattr(_os, "O_RDWR", 2) |
@@ -123,6 +128,8 @@ def _jail_install(policy):
             return
         if normcase(raw) in null_paths:
             return
+        if deny_write and (norm in deny_write or inside(norm, deny_write)):
+            die(f"{what} '{raw}': protected by the kernel")
         if not inside(norm, write_roots):
             die(f"{what} '{raw}' outside the permission ")
         if destructive and norm in write_roots:
@@ -206,7 +213,16 @@ def _worker_main(job_path):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
+    
+    # Install KLPython VFS inside this worker only.
+    vfs_path = os.path.join(
+        job["env"]["LIB_DIR"],
+        "kl_os.py"
+    )
 
+    vfs_module = load(vfs_path, "_kl_os")
+    vfs_module.install(job["env"]["ROOT_DIR"])
+    
     def register(module, commands, env):
         # Pick the call by signature. Catching TypeError would run register() twice
         # when its own body raises TypeError after doing part of its work.
@@ -292,13 +308,18 @@ if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == WORKER_FLAG:
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_HOME = os.path.join(ROOT_DIR, "root")
 BIN_DIR = os.path.join(ROOT_DIR, "usr", "bin")
+LIB_DIR = os.path.join(ROOT_DIR, "usr", "lib")
+HOME_DIR = os.path.join(ROOT_DIR, "home")
 TMP_DIR = os.path.join(ROOT_DIR, "tmp")
+TMP_RUN_DIR = os.path.join(TMP_DIR, ".run")        # job files, kernel only
+TMP_PROBE_DIR = os.path.join(TMP_DIR, ".probe")    # scratch space for package probes
 ETC_DIR = os.path.join(ROOT_DIR, "etc")
 CACHE_DIR = os.path.join(ROOT_DIR, "var", "cache")
 LOG_DIR = os.path.join(ROOT_DIR, "var", "log")
 MIRROR_DIR = os.path.join(ETC_DIR, "mirror")
 MIRROR_LIST_PATH = os.path.join(MIRROR_DIR, "mirror.txt")
 PERMS_PATH = os.path.join(ETC_DIR, "permissions.json")
+USERS_PATH = os.path.join(ETC_DIR, "passwd.json")  # accounts and password hashes, kernel only
 JAIL_CONF_PATH = os.path.join(ETC_DIR, "jail.json")
 INDEX_PATH = os.path.join(CACHE_DIR, "pack_index.json")
 PACKLIST_PATH = os.path.join(CACHE_DIR, "pack_list.json")
@@ -317,6 +338,7 @@ ENV = {
     "ROOT_DIR": ROOT_DIR,
     "ROOT_HOME": ROOT_HOME,
     "BIN_DIR": BIN_DIR,
+    "LIB_DIR": LIB_DIR,
     "ETC_DIR": ETC_DIR,
     "CACHE_DIR": CACHE_DIR,
     "LOG_DIR": LOG_DIR,
@@ -598,6 +620,268 @@ def save_permissions(data):
     _save_json(PERMS_PATH, data)
 
 
+# ==============================================================================
+# Accounts: users, passwords, su and sudo
+#
+#   * etc/users.json holds the accounts and PBKDF2 password hashes. Workers can
+#     neither read nor write it; only kernel builtins (passwd, adduser...) do.
+#   * A normal user can write only inside its own home and its own temp folder,
+#     and cannot read other users' homes or root's home.
+#   * root can write anywhere inside the kernel tree (system files) but, like
+#     everyone, never outside it.
+#   * root has NO password until 'passwd' is run for it. While that is the case,
+#     any user can 'su' to root, so the separation between users is only advisory.
+# ==============================================================================
+NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,30}$")
+PBKDF2_ITERATIONS = 200_000
+SUDO_TTL = 300  # seconds a successful sudo password stays valid
+SESSION = {"user": None, "effective": None, "stack": []}
+SUDO_CACHE = {}
+BASE_ENV = dict(ENV)
+BASE_OS_ENV = dict(os.environ)
+
+
+def load_users():
+    data = _load_json(USERS_PATH, {})
+    users = data.get("users") if isinstance(data, dict) else None
+    if not isinstance(users, dict):
+        users = {}
+    if "root" not in users:
+        users["root"] = {"uid": 0, "home": "root", "hash": None, "sudo": True}
+    return users
+
+
+def save_users(users):
+    os.makedirs(os.path.dirname(USERS_PATH), exist_ok=True)
+    tmp = USERS_PATH + ".new"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "users": users}, f, indent=2)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, USERS_PATH)
+
+
+def hash_password(password):
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password, stored):
+    try:
+        algo, iters, salt, digest = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), int(iters))
+        return hmac.compare_digest(dk.hex(), digest)
+    except (ValueError, AttributeError):
+        return False
+
+
+def is_root_user(name, users=None):
+    users = users or load_users()
+    return users.get(name, {}).get("uid") == 0
+
+
+def user_home(name, users=None):
+    users = users or load_users()
+    return os.path.join(ROOT_DIR, *users[name]["home"].split("/"))
+
+
+def user_tmp(name):
+    return os.path.join(TMP_DIR, name)
+
+
+def effective_user():
+    return SESSION["effective"]
+
+
+def ensure_user_dirs(name):
+    os.makedirs(user_home(name), exist_ok=True)
+    os.makedirs(user_tmp(name), exist_ok=True)
+
+
+def _apply_session(name):
+    """Give the shell the environment, variables and working directory of `name`."""
+    users = load_users()
+    ensure_user_dirs(name)
+    home = user_home(name, users)
+    ENV.clear()
+    ENV.update(BASE_ENV)
+    os.environ.clear()
+    os.environ.update(BASE_OS_ENV)
+    ENV.update({"username": name, "USER": name, "HOME": home})
+    os.environ.update({"USER": name, "USERNAME": name, "LOGNAME": name, "HOME": home})
+    os.chdir(home)
+
+
+def start_session(name):
+    SESSION["user"] = SESSION["effective"] = name
+    SESSION["stack"] = []
+    SUDO_CACHE.clear()
+    _apply_session(name)
+
+
+def push_session(name):
+    SESSION["stack"].append({"user": SESSION["user"], "env": dict(ENV),
+                             "osenv": dict(os.environ), "cwd": os.getcwd()})
+    SESSION["user"] = SESSION["effective"] = name
+    _apply_session(name)
+
+
+def pop_session():
+    frame = SESSION["stack"].pop()
+    ENV.clear()
+    ENV.update(frame["env"])
+    os.environ.clear()
+    os.environ.update(frame["osenv"])
+    SESSION["user"] = SESSION["effective"] = frame["user"]
+    try:
+        os.chdir(frame["cwd"])
+    except OSError:
+        os.chdir(user_home(frame["user"]))
+
+
+def read_password(prompt):
+    try:
+        return getpass.getpass(prompt)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+
+
+_DUMMY_HASH = []
+
+
+def check_password(name, prompt):
+    """Ask for the password of `name` (3 tries).
+
+    An account with no password is locked: it still asks, and every answer fails,
+    so nobody can tell a locked account from a wrong password.
+    """
+    rec = load_users().get(name)
+    if rec is None:
+        return False
+    stored = rec.get("hash")
+    for attempt in range(3):
+        pw = read_password(prompt)
+        if pw is None:
+            return False
+        if stored is not None:
+            if verify_password(pw, stored):
+                return True
+        else:
+            if not _DUMMY_HASH:
+                _DUMMY_HASH.append(hash_password(os.urandom(8).hex()))
+            verify_password(pw, _DUMMY_HASH[0])  # same cost as a real check
+        flog("WARN", "auth", f"failed password attempt for '{name}'" + (" (locked account)" if stored is None else ""))
+        print("Sorry, try again." if attempt < 2 else "Authentication failed.")
+        time.sleep(1)
+    return False
+
+
+def ask_new_password():
+    for _ in range(3):
+        pw1 = read_password("New password: ")
+        if pw1 is None:
+            return None
+        if len(pw1) < 1:
+            print("Password must be at least 4 characters.")
+            continue
+        pw2 = read_password("Retype new password: ")
+        if pw2 is None:
+            return None
+        if pw1 != pw2:
+            print("Sorry, passwords do not match.")
+            continue
+        return pw1
+    return None
+
+
+def name_problem(name, users):
+    if not NAME_RE.match(name):
+        return "use 1-31 characters: lowercase letters, digits, '_' or '-', starting with a letter or '_'"
+    if name in users:
+        return "that user already exists"
+    if name in _WIN_RESERVED or name in ("nobody", "daemon", "system"):
+        return "that name is reserved"
+    return None
+
+
+def create_user(name, password, sudo=False):
+    users = load_users()
+    uid = max([r.get("uid", 0) for r in users.values()] + [999]) + 1
+    users[name] = {"uid": uid, "home": f"home/{name}", "hash": hash_password(password), "sudo": bool(sudo)}
+    save_users(users)
+    ensure_user_dirs(name)
+    flog("INFO", "auth", f"account '{name}' created (uid {uid}, sudo={bool(sudo)})")
+
+
+def first_boot_setup():
+    """No regular account yet: ask for a name and password and create the first one."""
+    users = load_users()
+    if any(n != "root" for n in users):
+        return False
+    print("\nFirst-time setup: there are no user accounts yet.")
+    print("Create the first account. It is allowed to use 'sudo'.\n")
+    while True:
+        try:
+            name = input("Username: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(1)
+        problem = name_problem(name, users)
+        if problem:
+            print(f"Invalid username: {problem}.")
+            continue
+        break
+    pw = ask_new_password()
+    if pw is None:
+        print("Setup cancelled.")
+        sys.exit(1)
+    create_user(name, pw, sudo=True)
+    klog("OK", "auth", f"account '{name}' created")
+    print("root has no password. Run 'sudo passwd' to set one.\n")
+    start_session(name)
+    return True
+
+
+def login():
+    for _ in range(3):
+        try:
+            name = input(f"{platform.node()} login: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            sys.exit(0)
+        users = load_users()
+        if name in users:
+            if users[name].get("hash") is None or check_password(name, "Password: "):
+                flog("INFO", "auth", f"login: {name}")
+                start_session(name)
+                return
+        else:
+            read_password("Password: ")  # same prompt for unknown users
+            time.sleep(1)
+        print("Login incorrect")
+        # People often type their password at the username prompt: only log names that exist.
+        flog("WARN", "auth", f"login failed for '{name}'" if name in users else "login failed for an unknown user")
+    print("Too many failed attempts.")
+    sys.exit(1)
+
+
+def require_root(what):
+    if is_root_user(effective_user()):
+        return True
+    print(f"{what}: permission denied (root required, try 'sudo {what}')")
+    flog("DENY", "auth", f"{SESSION['user']}: '{what}' refused, root required")
+    return False
+
+
+# ==============================================================================
+# Jail configuration and per-user policy
+# ==============================================================================
 def load_jail_conf():
     conf = {"writable": [], "read_anywhere": False, "read_extra": [],
             "timeout_seconds": 0, "memory_mb": 2048, "output_mb": 16}
@@ -609,23 +893,69 @@ def load_jail_conf():
     return conf
 
 
-def build_policy(perms, hint):
+def build_policy(perms, hint, probe=False):
+    """What the audit hook enforces for the current effective user.
+
+    root   : may write anywhere in the kernel tree (system files), never outside it
+    others : may write only in their home and temp folder, and cannot read other homes
+    probe  : package probes run with a scratch folder and no access to any home
+    """
     conf = load_jail_conf()
-    write = [ROOT_HOME, TMP_DIR] + [p for p in conf["writable"] if isinstance(p, str)]
-    read = [ROOT_HOME, TMP_DIR, ROOT_DIR, sys.prefix, sys.base_prefix, sys.exec_prefix]
+    users = load_users()
+    user = effective_user()
+    if user is None and not probe:
+        raise RuntimeError("no active session")
+
+    read = [ROOT_DIR, sys.prefix, sys.base_prefix, sys.exec_prefix]
     read += [p for p in sys.path if p and os.path.exists(p)]
     read += [p for p in conf["read_extra"] if isinstance(p, str)]
-    # Logs hold every command the user typed and the permission store lists grants:
-    # packs (especially ones granted 'net') must not read them.
-    private = [LOG_DIR, PERMS_PATH]
+    protected = [USERS_PATH, TMP_RUN_DIR, JAIL_CONF_PATH]  # nobody but the kernel touches these
+
+    if probe:
+        write = [TMP_PROBE_DIR]
+        deny_read = protected + [LOG_DIR, PERMS_PATH]
+        deny_read += [user_home(n, users) for n in users] + [user_tmp(n) for n in users]
+    elif is_root_user(user, users):
+        write = [ROOT_DIR] + [p for p in conf["writable"] if isinstance(p, str)]
+        deny_read = list(protected)
+    else:
+        write = [user_home(user, users), user_tmp(user)]
+        deny_read = protected + [LOG_DIR, PERMS_PATH]
+        deny_read += [user_home(n, users) for n in users if n != user]
+        deny_read += [user_tmp(n) for n in users if n != user]
+
     return {
         "perms": list(perms),
         "hint": hint,
         "write": write,
         "read": read,
-        "deny_read": private,
+        "deny_read": deny_read,
+        "deny_write": protected,
         "read_any": bool(conf["read_anywhere"]),
     }
+
+
+def kernel_can_read(path):
+    """The same read rules the jail applies, for builtins that run inside the kernel."""
+    pol = build_policy([], "")
+
+    def norm(p):
+        return os.path.normcase(os.path.realpath(p))
+
+    target = norm(path)
+
+    def inside(root):
+        r = norm(root)
+        try:
+            return os.path.commonpath((target, r)) == r
+        except ValueError:
+            return False
+
+    if any(inside(d) for d in pol["deny_read"]):
+        return False
+    if pol["read_any"]:
+        return True
+    return any(inside(r) for r in pol["read"] + pol["write"])
 
 
 # ==============================================================================
@@ -635,9 +965,11 @@ _SECRET_RE = re.compile(r"(TOKEN|SECRET|PASSW|API[_-]?KEY|CREDENTIAL|PRIVATE[_-]
 EXEC_LOG_LIMIT = 20000
 
 
-def _child_env():
+def _child_env(temp=None):
+    temp = temp or TMP_DIR
+    os.makedirs(temp, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not _SECRET_RE.search(k)}
-    env["TEMP"] = env["TMP"] = env["TMPDIR"] = TMP_DIR
+    env["TEMP"] = env["TMP"] = env["TMPDIR"] = temp
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["KLPYTHON_JAIL"] = "1"
     return env
@@ -701,8 +1033,8 @@ def run_worker(job, stream=True, timeout=None):
     limit_mem = int(conf.get("memory_mb") or 0)
     limit_out = int(conf.get("output_mb") or 0) * 1024 * 1024
 
-    os.makedirs(TMP_DIR, exist_ok=True)
-    fd, job_path = tempfile.mkstemp(prefix="job-", suffix=".json", dir=TMP_DIR)
+    os.makedirs(TMP_RUN_DIR, exist_ok=True)
+    fd, job_path = tempfile.mkstemp(prefix="job-", suffix=".json", dir=TMP_RUN_DIR)
     out = []
     size = 0
     total = 0
@@ -714,7 +1046,7 @@ def run_worker(job, stream=True, timeout=None):
         argv = [sys.executable, "-u", "-B", "-E", "-X", "utf8",
                 os.path.abspath(__file__), WORKER_FLAG, job_path]
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                env=_child_env(), cwd=job["cwd"])
+                                env=_child_env(job.get("temp")), cwd=job["cwd"])
         watcher = threading.Thread(target=_watchdog, args=(proc, state, stop, limit_time, limit_mem),
                                    daemon=True)
         watcher.start()
@@ -779,9 +1111,10 @@ def all_command_names():
 
 def _probe_run(files):
     """One jailed probe worker for several packs. Returns (results or None, failure detail)."""
+    os.makedirs(TMP_PROBE_DIR, exist_ok=True)
     job = {
-        "mode": "probe", "files": files, "env": dict(ENV), "cwd": ROOT_HOME,
-        "policy": build_policy([], "probe"),
+        "mode": "probe", "files": files, "env": dict(BASE_ENV), "cwd": TMP_PROBE_DIR,
+        "temp": TMP_PROBE_DIR, "policy": build_policy([], "probe", probe=True),
     }
     rc, out = run_worker(job, stream=False, timeout=PROBE_TIMEOUT)
     for line in reversed(out.splitlines()):
@@ -826,7 +1159,7 @@ def load_bin_commands(sync=True, retry_failed=False):
     """
     init_logging()
     klog("INFO", "bs.core", f"KLPython Bin Service starting (kernel {ver}, jail edition)")
-    for d in (BIN_DIR, ROOT_HOME, TMP_DIR, ETC_DIR, CACHE_DIR):
+    for d in (BIN_DIR, ROOT_HOME, HOME_DIR, TMP_DIR, TMP_RUN_DIR, TMP_PROBE_DIR, ETC_DIR, CACHE_DIR):
         os.makedirs(d, exist_ok=True)
     if not os.path.exists(JAIL_CONF_PATH):
         try:
@@ -941,7 +1274,8 @@ def run_pack_command(cmd, args):
 
     job = {
         "mode": "cmd", "pack": pack["path"], "cmd": cmd, "args": list(args),
-        "env": dict(ENV), "cwd": os.getcwd() if os.path.isdir(os.getcwd()) else ROOT_HOME,
+        "env": dict(ENV), "cwd": os.getcwd() if os.path.isdir(os.getcwd()) else user_home(effective_user()),
+        "temp": user_tmp(effective_user()),
         "names": all_command_names(),
         "policy": build_policy(effective, f"run 'bin allow {_stem(fname)}'"),
     }
@@ -999,10 +1333,35 @@ def b_cd(args):
     if not args:
         print(os.getcwd())
         return
+
     raw_target = " ".join(args).strip()
-    target = ROOT_DIR if raw_target in ("/", "\\") else raw_target
+
+    home = os.environ.get("HOME") or user_home(SESSION["user"])
+
+    if raw_target == "~":
+        target = home
+
+    elif raw_target.startswith("~/") or raw_target.startswith("~\\"):
+        target = os.path.join(home, raw_target[2:])
+
+    elif raw_target in ("/", "\\"):
+        target = ROOT_DIR
+
+    elif raw_target.startswith("/") or raw_target.startswith("\\"):
+        target = os.path.join(ROOT_DIR, raw_target.lstrip("/\\"))
+
+    else:
+        target = os.path.abspath(raw_target)
+
+    target = os.path.abspath(target)
+
+    if not kernel_can_read(target):
+        print(f"cd: {raw_target}: Permission denied")
+        flog("DENY", "auth", f"{SESSION['user']}: cd {raw_target} refused")
+        return
+
     try:
-        os.chdir(os.path.expanduser(target))
+        os.chdir(target)
     except FileNotFoundError:
         print(f"cd: {raw_target}: No such file or directory")
     except NotADirectoryError:
@@ -1011,7 +1370,6 @@ def b_cd(args):
         print(f"cd: {raw_target}: Permission denied")
     except OSError as e:
         print(f"cd: {raw_target}: {e.strerror or e}")
-
 
 @builtin("pwd")
 def b_pwd(args):
@@ -1071,7 +1429,213 @@ def b_exit(args):
             print(f"exit: {args[0]}: numeric argument required")
             return
     print("exit")
+    if SESSION["stack"]:
+        left = SESSION["user"]
+        pop_session()
+        flog("INFO", "auth", f"{left} left, back to {SESSION['user']}")
+        return
     run = False
+
+
+
+# ------------------------------ users: whoami, id, passwd, su, sudo ------------------
+@builtin("whoami")
+def b_whoami(args):
+    print(effective_user())
+
+
+@builtin("id")
+def b_id(args):
+    users = load_users()
+    name = effective_user()
+    rec = users[name]
+    print(f"uid={rec['uid']}({name}) sudo={'yes' if rec.get('sudo') else 'no'} "
+          f"home={user_home(name, users)}")
+
+
+@builtin("passwd")
+def b_passwd(args):
+    delete = "-d" in args
+    names = [a for a in args if not a.startswith("-")]
+    users = load_users()
+    caller = effective_user()
+    target = names[0] if names else caller
+    if target not in users:
+        print(f"passwd: user '{target}' does not exist")
+        return
+    caller_root = is_root_user(caller, users)
+    if target != caller and not caller_root:
+        print("passwd: you may only change your own password")
+        flog("DENY", "auth", f"{SESSION['user']}: passwd {target} refused")
+        return
+
+    if delete:
+        if not caller_root:
+            print("passwd: only root can remove a password")
+            return
+        users[target]["hash"] = None
+        save_users(users)
+        print(f"passwd: password of '{target}' removed (login without a password is possible)")
+        flog("INFO", "auth", f"password of '{target}' removed by {SESSION['user']}")
+        return
+
+    if not caller_root and users[target].get("hash") is not None:
+        if not check_password(target, "Current password: "):
+            print("passwd: authentication failure")
+            return
+    pw = ask_new_password()
+    if pw is None:
+        print("passwd: password unchanged")
+        return
+    users[target]["hash"] = hash_password(pw)
+    save_users(users)
+    SUDO_CACHE.pop(target, None)
+    print("passwd: password updated successfully")
+    flog("INFO", "auth", f"password of '{target}' changed by {SESSION['user']}")
+
+
+@builtin("su")
+def b_su(args):
+    names = [a for a in args if not a.startswith("-")]
+    target = names[0] if names else "root"
+    users = load_users()
+    if target not in users:
+        print(f"su: user {target} does not exist")
+        return
+    if not is_root_user(effective_user(), users):
+        if not check_password(target, "Password: "):
+            print("su: Authentication failure")
+            flog("DENY", "auth", f"{SESSION['user']}: su {target} failed")
+            return
+    flog("INFO", "auth", f"{SESSION['user']} -> su {target}")
+    push_session(target)
+
+
+@builtin("sudo")
+def b_sudo(args):
+    rest = list(args)
+    target = "root"
+    real = SESSION["user"]
+    while rest and rest[0].startswith("-"):
+        opt = rest.pop(0)
+        if opt == "-k":
+            SUDO_CACHE.pop(real, None)
+            print("sudo: cached credentials forgotten")
+        elif opt == "-u" and rest:
+            target = rest.pop(0)
+        else:
+            print("usage: sudo [-k] [-u user] <command> [args...]")
+            return
+    if not rest:
+        if not args:
+            print("usage: sudo [-k] [-u user] <command> [args...]")
+        return
+
+    users = load_users()
+    if target not in users:
+        print(f"sudo: unknown user '{target}'")
+        return
+
+    if not is_root_user(effective_user(), users):
+        rec = users.get(real, {})
+        if not rec.get("sudo"):
+            print(f"sudo: {real} is not in the sudoers list. This incident has been logged.")
+            flog("DENY", "auth", f"{real}: sudo refused (not a sudoer): {' '.join(rest)}")
+            return
+        if SUDO_CACHE.get(real, 0) < time.monotonic():
+            if rec.get("hash") is None:
+                print("sudo: set a password first with 'passwd'")
+                return
+            if not check_password(real, f"[sudo] password for {real}: "):
+                print("sudo: authentication failure")
+                flog("DENY", "auth", f"{real}: sudo authentication failed")
+                return
+            SUDO_CACHE[real] = time.monotonic() + SUDO_TTL
+
+    flog("INFO", "auth", f"{real} : sudo as {target} : {' '.join(rest)}")
+    previous, depth = SESSION["effective"], len(SESSION["stack"])
+    SESSION["effective"] = target
+    try:
+        dispatch(rest[0].lower(), rest[1:])
+    finally:
+        if len(SESSION["stack"]) == depth:  # 'sudo su' opens a new session, keep it
+            SESSION["effective"] = previous
+
+
+@builtin("adduser")
+def b_adduser(args):
+    if not require_root("adduser"):
+        return
+    sudo = "--sudo" in args
+    names = [a for a in args if not a.startswith("-")]
+    if len(names) != 1:
+        print("usage: adduser [--sudo] <name>")
+        return
+    name = names[0].lower()
+    problem = name_problem(name, load_users())
+    if problem:
+        print(f"adduser: {problem}")
+        return
+    pw = ask_new_password()
+    if pw is None:
+        print("adduser: cancelled")
+        return
+    create_user(name, pw, sudo=sudo)
+    print(f"adduser: user '{name}' created, home {user_home(name)}")
+
+
+@builtin("deluser")
+def b_deluser(args):
+    if not require_root("deluser"):
+        return
+    remove_home = "--remove-home" in args
+    names = [a for a in args if not a.startswith("-")]
+    if len(names) != 1:
+        print("usage: deluser [--remove-home] <name>")
+        return
+    name = names[0]
+    users = load_users()
+    active = {SESSION["user"], SESSION["effective"]} | {f["user"] for f in SESSION["stack"]}
+    if name not in users:
+        print(f"deluser: user '{name}' does not exist")
+    elif name == "root":
+        print("deluser: root cannot be removed")
+    elif name in active:
+        print(f"deluser: '{name}' is logged in")
+    else:
+        home = user_home(name, users)
+        del users[name]
+        save_users(users)
+        SUDO_CACHE.pop(name, None)
+        if remove_home:
+            for path, base in ((home, HOME_DIR), (user_tmp(name), TMP_DIR)):
+                if os.path.dirname(os.path.realpath(path)) == os.path.realpath(base):
+                    shutil.rmtree(path, ignore_errors=True)
+        flog("INFO", "auth", f"account '{name}' removed by {SESSION['user']} (home removed: {remove_home})")
+        print(f"deluser: user '{name}' removed" + ("" if remove_home else f" (home kept at {home})"))
+
+
+@builtin("sudoers")
+def b_sudoers(args):
+    if not require_root("sudoers"):
+        return
+    users = load_users()
+    action = args[0] if args else "list"
+    if action == "list":
+        for n, rec in sorted(users.items()):
+            if rec.get("sudo"):
+                print(n)
+    elif action in ("add", "rm") and len(args) == 2:
+        name = args[1]
+        if name not in users or name == "root":
+            print(f"sudoers: cannot change '{name}'")
+            return
+        users[name]["sudo"] = action == "add"
+        save_users(users)
+        flog("INFO", "auth", f"sudo for '{name}': {action} by {SESSION['user']}")
+        print(f"sudoers: '{name}' {'may now' if action == 'add' else 'may no longer'} use sudo")
+    else:
+        print("usage: sudoers [list | add <user> | rm <user>]")
 
 
 # ------------------------------ script engine (.kl) ----------------------------
@@ -1273,6 +1837,13 @@ def b_run(args):
     if os.path.isdir(filename):
         print(f"run: {filename}: Is a directory")
         return
+    if not kernel_can_read(os.path.abspath(filename)):
+        print(f"run: {filename}: Permission denied")
+        flog("DENY", "auth", f"{SESSION['user']}: run {filename} refused")
+        return
+    if flags & {"exec", "native"} and not is_root_user(effective_user()):
+        print("run: --exec and --native are restricted to root (try 'sudo run ...')")
+        return
 
     ext = os.path.splitext(filename)[1].lower()
     kind = _shebang_kind(filename)
@@ -1288,7 +1859,7 @@ def b_run(args):
         if kind == "python" or ext == ".py":
             job = {
                 "mode": "script", "script": os.path.abspath(filename), "args": extra,
-                "env": dict(ENV), "cwd": os.getcwd(),
+                "env": dict(ENV), "cwd": os.getcwd(), "temp": user_tmp(effective_user()),
                 "policy": build_policy(sorted(flags), "re-run with --net / --exec / --native"),
             }
             flog("INFO", "bs.exec", f"run {filename} [grants: {', '.join(sorted(flags)) or 'none'}]")
@@ -1313,6 +1884,9 @@ def b_run(args):
             print(f"run: {filename}: unsupported or unrecognized file type")
             return
 
+        if not is_root_user(effective_user()):
+            print("run: native programs run outside the jail; only root may start them (try 'sudo run ...')")
+            return
         if "exec" not in flags and not _confirm(
                 f"run: '{filename}' is a native program and runs OUTSIDE the jail. Continue?"):
             print("run: cancelled")
@@ -1563,9 +2137,16 @@ def bin_allow(rest):
         klog("OK", "bs.pm", f"{f}: granted {', '.join(PACKS[f]['meta']['permissions'])}")
 
 
+_BIN_ROOT_ONLY = {"install", "add", "uninstall", "remove", "del", "allow", "deny", "revoke",
+                  "update", "refresh", "log"}
+
+
 def bin_command(args):
     sub = args[0] if args else ""
     rest = args[1:]
+    if (sub in _BIN_ROOT_ONLY or (sub == "jail" and rest and rest[0] in ("add", "rm"))) \
+            and not require_root(f"bin {sub}"):
+        return
 
     if sub == "reload":
         klog("INFO", "bs.pm", "reloading packages from local storage (retrying failed ones)")
@@ -1662,8 +2243,8 @@ def bin_command(args):
             klog("OK", "bs.jail", f"writable directories updated ({action}: {path})")
         else:
             print(f"root's home   : {ROOT_HOME}")
-            print(f"Temp directory: {TMP_DIR} (writable)")
-            print(f"Extra writable: {', '.join(conf['writable']) or 'none'}")
+            print(f"Home / temp   : per user (home/<user>, tmp/<user>), root may write the whole tree")
+            print(f"Extra writable: {', '.join(conf['writable']) or 'none'} (root only)")
             print(f"Limits        : time {conf['timeout_seconds'] or 'off'}s, memory {conf['memory_mb'] or 'off'} MB, "
                   f"output {conf['output_mb'] or 'off'} MB")
             print(f"Read outside  : {'allowed' if conf['read_anywhere'] else 'denied'}")
@@ -1704,11 +2285,14 @@ BUILTINS["bin"] = bin_command
 # ==============================================================================
 def main():
     global run
-    if os.path.isdir(ROOT_HOME) or os.makedirs(ROOT_HOME, exist_ok=True) is None:
-        os.chdir(ROOT_HOME)
+    for d in (ROOT_HOME, HOME_DIR, TMP_DIR):
+        os.makedirs(d, exist_ok=True)
     load_bin_commands(sync=False)  # offline-first: the mirror is only contacted by 'bin update'
     time.sleep(1)
     #env.clear()
+
+    if not first_boot_setup():
+        login()
     print(rf"""
 Welcome to klpython {ver} by longtrinh2666 on github.
                      ┌──────────────────────────┐
@@ -1723,18 +2307,29 @@ Welcome to klpython {ver} by longtrinh2666 on github.
                      │      \$$     |         \ │
                      │              \$$$$$$$$$$ │
                      └──────────────────────────┘
-""") 
-
+""")
     while run:
         cwd = os.getcwd()
         os.environ["PWD"] = cwd
         PWD = cwd
+
+        users = load_users()
+        user = SESSION["user"]
+        sign = "#" if is_root_user(user, users) else "$"
+        HOME = user_home(user, users)
+
         norm_cwd = os.path.normcase(os.path.realpath(cwd))
+        norm_home = os.path.normcase(os.path.realpath(HOME))
         norm_root = os.path.normcase(os.path.realpath(ROOT_DIR))
 
         try:
             if norm_cwd == norm_root:
                 disp_pwd = "/"
+            elif norm_cwd == norm_home:
+                disp_pwd = "~"
+            elif os.path.commonpath((norm_cwd, norm_home)) == norm_home:
+                rel = os.path.relpath(cwd, HOME).replace("\\", "/")
+                disp_pwd = f"~/{rel}"
             elif os.path.commonpath((norm_cwd, norm_root)) == norm_root:
                 rel = os.path.relpath(cwd, ROOT_DIR).replace("\\", "/")
                 disp_pwd = f"/{rel}"
@@ -1744,12 +2339,18 @@ Welcome to klpython {ver} by longtrinh2666 on github.
             disp_pwd = cwd
 
         try:
-            user_input = input(f"{username}@{platform.node()}: {PWD}$ ").strip()
-        except (EOFError, KeyboardInterrupt):
+            user_input = input(f"{user}@{platform.node()}: {disp_pwd}{sign} ").strip()
+        except EOFError:
+            if SESSION["stack"]:  # Ctrl+D leaves a 'su' session like 'exit' does
+                print()
+                pop_session()
+                continue
+            break
+        except KeyboardInterrupt:
             break
         if not user_input:
             continue
-        
+
         try:
             parts = split_line(user_input)
         except ValueError as e:
@@ -1759,7 +2360,7 @@ Welcome to klpython {ver} by longtrinh2666 on github.
             continue
 
         cmd, args = parts[0].lower(), parts[1:]
-        flog("INFO", "shell", f"{username}: {PWD}# {user_input}")  # silent: log file only
+        flog("INFO", "shell", f"{user}: {cwd}{sign} {user_input}")  # silent: log file only
         if cmd.startswith("#"):
             continue
         try:

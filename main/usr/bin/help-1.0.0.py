@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "List the commands available in this shell"
+permissions = ["native", "exec"]
+
 
 import textwrap
 
@@ -42,6 +44,14 @@ ENTRIES = [
     (("tar",), "tar ls <tar>", "List the contents of a tar archive."),
     (("untar",), "untar <tar> [dst]", "Extract a tar archive."),
     (("nwm",), "nwm [command]", "Network manager. Run one command, or open its shell."),
+    (("whoami",), "whoami", "Print the current user name."),
+    (("id",), "id", "Show uid, sudo rights and home folder."),
+    (("passwd",), "passwd [-d] [user]", "Change a password. Root: any user; -d removes it."),
+    (("su",), "su [user]", "Switch user (default root). 'exit' goes back."),
+    (("sudo",), "sudo [-k][-u user] <cmd>", "Run a command as root (or another user)."),
+    (("adduser",), "adduser [--sudo] <name>", "Create a user (root only)."),
+    (("deluser",), "deluser [--remove-home] <n>", "Delete a user (root only)."),
+    (("sudoers",), "sudoers [add|rm|list] [u]", "Choose who may use sudo (root only)."),
     (("clear", "cls"), "clear | cls", "Clear the screen."),
     (("exit",), "exit [status]", "Quit the shell."),
 ]

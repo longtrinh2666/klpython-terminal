@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Remove files and directory trees"
+permissions = ["native", "exec"]
+
 
 import os
 import shutil

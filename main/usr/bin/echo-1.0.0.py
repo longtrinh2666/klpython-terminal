@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Print text, expand variables, redirect output to a file"
+permissions = ["native", "exec"]
+
 
 import os
 import re

@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Extract zip archives"
+permissions = ["native", "exec"]
+
 
 import zipfile
 

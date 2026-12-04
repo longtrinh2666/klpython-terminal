@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Run test() from the optional 'env' module"
+permissions = ["native", "exec"]
+
 
 
 def register(commands, ENV=None):

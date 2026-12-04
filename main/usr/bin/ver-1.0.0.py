@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Print the KLPython kernel version"
+permissions = ["native", "exec"]
+
 
 import platform
 

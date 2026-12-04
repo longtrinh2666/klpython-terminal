@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Pause for a number of seconds, minutes or hours"
+permissions = ["native", "exec"]
+
 
 import math
 import time

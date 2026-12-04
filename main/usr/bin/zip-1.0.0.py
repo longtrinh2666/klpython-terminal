@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Create zip archives and list their contents"
+permissions = ["native", "exec"]
+
 
 import os
 import zipfile

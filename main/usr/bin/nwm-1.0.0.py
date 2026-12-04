@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Network manager: interfaces, Wi-Fi, ping, speed test, public IP (direct or interactive)"
+permissions = ["native", "exec"]
+
 
 import os
 import platform

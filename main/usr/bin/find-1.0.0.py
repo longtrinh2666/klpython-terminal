@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Search file and folder names below a directory"
+permissions = ["native", "exec"]
+
 
 import os
 

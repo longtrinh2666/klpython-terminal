@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Print the contents of a file (Windows-style alias of cat)"
+permissions = ["native", "exec"]
+
 
 import os
 

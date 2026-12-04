@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Extract tar archives safely"
+permissions = ["native", "exec"]
+
 
 import os
 import tarfile

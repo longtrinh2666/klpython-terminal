@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Open an interactive Python console"
+permissions = ["native", "exec"]
+
 
 import code
 

@@ -1,6 +1,8 @@
 author = "longtrinh2666"
 version = "1.0.0"
 description = "Copy files, or directory trees with -f"
+permissions = ["native", "exec"]
+
 
 import os
 import shutil
